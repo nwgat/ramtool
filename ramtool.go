@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
+	"os/exec"
 	"regexp"
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/StackExchange/wmi"
@@ -119,6 +124,7 @@ const (
 	CDRF_NOTIFYSUBITEMDRAW = 0x00000020
 
 	ICC_LISTVIEW_CLASSES = 0x00000001
+	CREATE_NO_WINDOW     = 0x08000000
 )
 
 type WNDCLASSEXW struct {
@@ -279,10 +285,70 @@ func isSpeedOK(active, rated uint32) bool {
 	return a >= r*9 && a <= r*11
 }
 
-func getMemoryReport() (MemoryReport, error) {
+func queryPhysicalMemoryCIM() ([]Win32_PhysicalMemory, error) {
+	const psScript = `Get-CimInstance -ClassName Win32_PhysicalMemory -ErrorAction Stop | Select-Object DeviceLocator,BankLabel,Capacity,Speed,ConfiguredClockSpeed,PartNumber | ConvertTo-Json -Compress`
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var lastErr error
+	for _, shell := range []string{"powershell.exe", "pwsh.exe"} {
+		cmd := exec.CommandContext(ctx, shell, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript)
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			HideWindow:    true,
+			CreationFlags: CREATE_NO_WINDOW,
+		}
+		out, err := cmd.Output()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+
+		data := bytes.TrimSpace(bytes.TrimPrefix(out, []byte{0xEF, 0xBB, 0xBF}))
+		if len(data) == 0 || bytes.Equal(data, []byte("null")) {
+			return nil, nil
+		}
+
+		if data[0] == '{' {
+			var single Win32_PhysicalMemory
+			if err := json.Unmarshal(data, &single); err != nil {
+				return nil, err
+			}
+			return []Win32_PhysicalMemory{single}, nil
+		}
+
+		var dst []Win32_PhysicalMemory
+		if err := json.Unmarshal(data, &dst); err != nil {
+			return nil, err
+		}
+		return dst, nil
+	}
+
+	return nil, lastErr
+}
+
+func queryPhysicalMemory() ([]Win32_PhysicalMemory, error) {
 	var dst []Win32_PhysicalMemory
 	q := wmi.CreateQuery(&dst, "")
-	if err := wmi.Query(q, &dst); err != nil {
+	wmiErr := wmi.Query(q, &dst)
+	if wmiErr == nil && len(dst) > 0 {
+		return dst, nil
+	}
+
+	cimDst, cimErr := queryPhysicalMemoryCIM()
+	if cimErr == nil {
+		return cimDst, nil
+	}
+
+	if wmiErr != nil {
+		return nil, fmt.Errorf("WMI failed (%v); Get-CimInstance fallback failed (%v)", wmiErr, cimErr)
+	}
+	return dst, nil
+}
+
+func getMemoryReport() (MemoryReport, error) {
+	dst, err := queryPhysicalMemory()
+	if err != nil {
 		return MemoryReport{}, err
 	}
 
@@ -344,7 +410,7 @@ func populateData() {
 		isDualChannel = false
 		isFastSpeed = false
 		currentDIMMs = nil
-		procSetWindowTextW.Call(uintptr(hwndMode), uintptr(unsafe.Pointer(toUTF16Ptr("WMI Error: "+err.Error()))))
+		procSetWindowTextW.Call(uintptr(hwndMode), uintptr(unsafe.Pointer(toUTF16Ptr("Query Error: "+err.Error()))))
 		procSetWindowTextW.Call(uintptr(hwndTotal), uintptr(unsafe.Pointer(toUTF16Ptr("-"))))
 		procSetWindowTextW.Call(uintptr(hwndSpeed), uintptr(unsafe.Pointer(toUTF16Ptr("-"))))
 		procSetWindowTextW.Call(uintptr(hwndOk), uintptr(unsafe.Pointer(toUTF16Ptr(""))))

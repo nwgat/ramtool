@@ -1,6 +1,6 @@
 # ramtool
 
-A lightweight native Windows GUI utility written in Go to inspect installed RAM, channel mode, and memory speeds via WMI (`Win32_PhysicalMemory`).
+A lightweight native Windows GUI utility written in Go to inspect installed RAM, channel mode, and memory speeds via WMI (`Win32_PhysicalMemory`), with an automatic PowerShell `Get-CimInstance` fallback if WMI is unavailable.
 
 ## Features
 
