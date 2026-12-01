@@ -1,0 +1,752 @@
+package main
+
+import (
+	"fmt"
+	"regexp"
+	"runtime"
+	"strings"
+	"syscall"
+	"unsafe"
+
+	"github.com/StackExchange/wmi"
+	"golang.org/x/sys/windows"
+)
+
+var (
+	user32   = windows.NewLazySystemDLL("user32.dll")
+	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
+	gdi32    = windows.NewLazySystemDLL("gdi32.dll")
+	comctl32 = windows.NewLazySystemDLL("comctl32.dll")
+
+	procRegisterClassExW     = user32.NewProc("RegisterClassExW")
+	procCreateWindowExW      = user32.NewProc("CreateWindowExW")
+	procDefWindowProcW       = user32.NewProc("DefWindowProcW")
+	procGetMessageW          = user32.NewProc("GetMessageW")
+	procTranslateMessage     = user32.NewProc("TranslateMessage")
+	procDispatchMessageW     = user32.NewProc("DispatchMessageW")
+	procPostQuitMessage      = user32.NewProc("PostQuitMessage")
+	procShowWindow           = user32.NewProc("ShowWindow")
+	procUpdateWindow         = user32.NewProc("UpdateWindow")
+	procSendMessageW         = user32.NewProc("SendMessageW")
+	procSetWindowTextW       = user32.NewProc("SetWindowTextW")
+	procLoadCursorW          = user32.NewProc("LoadCursorW")
+	procGetClientRect        = user32.NewProc("GetClientRect")
+	procMoveWindow           = user32.NewProc("MoveWindow")
+	procInvalidateRect       = user32.NewProc("InvalidateRect")
+	procBeginPaint           = user32.NewProc("BeginPaint")
+	procEndPaint             = user32.NewProc("EndPaint")
+	procSetProcessDPIAware   = user32.NewProc("SetProcessDPIAware")
+	procGetModuleHandleW     = kernel32.NewProc("GetModuleHandleW")
+	procSetTextColor         = gdi32.NewProc("SetTextColor")
+	procSetBkColor           = gdi32.NewProc("SetBkColor")
+	procCreateFontW          = gdi32.NewProc("CreateFontW")
+	procCreateSolidBrush     = gdi32.NewProc("CreateSolidBrush")
+	procCreatePen            = gdi32.NewProc("CreatePen")
+	procSelectObject         = gdi32.NewProc("SelectObject")
+	procRoundRect            = gdi32.NewProc("RoundRect")
+	procDeleteObject         = gdi32.NewProc("DeleteObject")
+	procInitCommonControlsEx = comctl32.NewProc("InitCommonControlsEx")
+)
+
+const (
+	WS_OVERLAPPEDWINDOW = 0x00CF0000
+	WS_VISIBLE          = 0x10000000
+	WS_CHILD            = 0x40000000
+	WS_BORDER           = 0x00800000
+	WS_CLIPCHILDREN     = 0x02000000
+
+	SS_LEFT        = 0x00000000
+	SS_CENTER      = 0x00000001
+	SS_RIGHT       = 0x00000002
+	SS_CENTERIMAGE = 0x00000200
+	SS_ENDELLIPSIS = 0x00004000
+
+	WM_CREATE         = 0x0001
+	WM_DESTROY        = 0x0002
+	WM_SIZE           = 0x0005
+	WM_PAINT          = 0x000F
+	WM_SETFONT        = 0x0030
+	WM_NOTIFY         = 0x004E
+	WM_CTLCOLORSTATIC = 0x0138
+
+	SW_SHOW   = 5
+	IDC_ARROW = 32512
+
+	FW_NORMAL         = 400
+	FW_SEMIBOLD       = 600
+	FW_BOLD           = 700
+	DEFAULT_CHARSET   = 1
+	CLEARTYPE_QUALITY = 5
+	PS_SOLID          = 0
+
+	// CrystalDiskInfo-inspired light palette (Win32 COLORREF: 0x00BBGGRR)
+	COLOR_BG        = 0x00F9F5F2 // #F2F5F9 cool light gray canvas
+	COLOR_WHITE     = 0x00FFFFFF // #FFFFFF field & card background
+	COLOR_BORDER    = 0x00E1D7CC // #CCD7E1 crisp muted border
+	COLOR_LABEL     = 0x0077655A // #5A6577 muted label text
+	COLOR_TEXT      = 0x0037291F // #1F2937 primary dark text
+	COLOR_GREEN     = 0x00368A13 // #138A36 status green text
+	COLOR_OK_BG     = 0x00EAF6EC // #ECF6EA soft green OK card fill
+	COLOR_OK_BORDER = 0x006BC27A // #7AC26B soft green OK card border
+	COLOR_ROW_ALT   = 0x00FCF8F4 // #F4F8FC subtle zebra striping
+
+	LVS_REPORT                   = 0x0001
+	LVS_SINGLESEL                = 0x0004
+	LVM_FIRST                    = 0x1000
+	LVM_DELETEALLITEMS           = LVM_FIRST + 9
+	LVM_INSERTITEMW              = LVM_FIRST + 77
+	LVM_SETITEMTEXTW             = LVM_FIRST + 116
+	LVM_INSERTCOLUMNW            = LVM_FIRST + 97
+	LVM_SETEXTENDEDLISTVIEWSTYLE = LVM_FIRST + 54
+	LVS_EX_FULLROWSELECT         = 0x0020
+	LVS_EX_GRIDLINES             = 0x0001
+	LVS_EX_DOUBLEBUFFER          = 0x00010000
+
+	LVCF_FMT   = 0x0001
+	LVCF_WIDTH = 0x0002
+	LVCF_TEXT  = 0x0004
+	LVIF_TEXT  = 0x0001
+
+	// Custom draw constants for ListView
+	NM_CUSTOMDRAW         = ^uint32(11) // (UINT)(0 - 12)
+	CDDS_PREPAINT         = 0x00000001
+	CDDS_ITEM             = 0x00010000
+	CDDS_SUBITEM          = 0x00020000
+	CDDS_ITEMPREPAINT     = CDDS_ITEM | CDDS_PREPAINT
+	CDRF_NEWFONT          = 0x00000002
+	CDRF_NOTIFYITEMDRAW   = 0x00000020
+	CDRF_NOTIFYSUBITEMDRAW = 0x00000020
+
+	ICC_LISTVIEW_CLASSES = 0x00000001
+)
+
+type WNDCLASSEXW struct {
+	CbSize        uint32
+	Style         uint32
+	LpfnWndProc   uintptr
+	CbClsExtra    int32
+	CbWndExtra    int32
+	HInstance     windows.Handle
+	HIcon         windows.Handle
+	HCursor       windows.Handle
+	HbrBackground windows.Handle
+	LpszMenuName  *uint16
+	LpszClassName *uint16
+	HIconSm       windows.Handle
+}
+
+type POINT struct{ X, Y int32 }
+type RECT struct{ Left, Top, Right, Bottom int32 }
+
+type PAINTSTRUCT struct {
+	Hdc         windows.Handle
+	FErase      int32
+	RcPaint     RECT
+	FRestore    int32
+	FIncUpdate  int32
+	RgbReserved [32]byte
+}
+
+type MSG struct {
+	HWnd    windows.Handle
+	Message uint32
+	WParam  uintptr
+	LParam  uintptr
+	Time    uint32
+	Pt      POINT
+}
+
+type INITCOMMONCONTROLSEX struct {
+	DwSize uint32
+	DwICC  uint32
+}
+
+type LVCOLUMNW struct {
+	Mask       uint32
+	Fmt        int32
+	Cx         int32
+	PszText    *uint16
+	CchTextMax int32
+	ISubItem   int32
+	IImage     int32
+	IOrder     int32
+}
+
+type LVITEMW struct {
+	Mask       uint32
+	IItem      int32
+	ISubItem   int32
+	State      uint32
+	StateMask  uint32
+	PszText    *uint16
+	CchTextMax int32
+	IImage     int32
+	LParam     uintptr
+}
+
+type NMHDR struct {
+	HwndFrom windows.Handle
+	IdFrom   uintptr
+	Code     uint32
+}
+
+type NMCUSTOMDRAW struct {
+	Hdr         NMHDR
+	DwDrawStage uint32
+	Hdc         windows.Handle
+	Rc          RECT
+	DwItemSpec  uintptr
+	UItemState  uint32
+	LItemlParam uintptr
+}
+
+type NMLVCUSTOMDRAW struct {
+	Nmcd      NMCUSTOMDRAW
+	ClrText   uint32
+	ClrTextBk uint32
+	ISubItem  int32
+}
+
+type Win32_PhysicalMemory struct {
+	DeviceLocator        string
+	BankLabel            string
+	Capacity             uint64
+	Speed                uint32
+	ConfiguredClockSpeed uint32
+	PartNumber           string
+}
+
+type MemoryReport struct {
+	ModeValue     string
+	TotalValue    string
+	SpeedValue    string
+	IsDualChannel bool
+	IsFastSpeed   bool
+	DIMMs         []Win32_PhysicalMemory
+}
+
+var (
+	hwndMain     windows.Handle
+	hwndLblMode  windows.Handle
+	hwndLblTotal windows.Handle
+	hwndLblSpeed windows.Handle
+	hwndMode     windows.Handle
+	hwndTotal    windows.Handle
+	hwndSpeed    windows.Handle
+	hwndOk       windows.Handle
+	hwndListView windows.Handle
+
+	hFontUI    windows.Handle
+	hFontValue windows.Handle
+	hFontBigOk windows.Handle
+
+	hBrushBg       windows.Handle
+	hBrushWhite    windows.Handle
+	hBrushOkBg     windows.Handle
+	hPenBorder     windows.Handle
+	hPenOkBorder   windows.Handle
+
+	isDualChannel bool
+	isFastSpeed   bool
+	currentDIMMs  []Win32_PhysicalMemory
+)
+
+func toUTF16Ptr(s string) *uint16 {
+	p, err := windows.UTF16PtrFromString(s)
+	if err != nil {
+		panic(err)
+	}
+	return p
+}
+
+func createSegoeFont(height int32, weight uintptr) windows.Handle {
+	f, _, _ := procCreateFontW.Call(
+		uintptr(height), 0, 0, 0,
+		weight, 0, 0, 0,
+		DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+		uintptr(unsafe.Pointer(toUTF16Ptr("Segoe UI"))),
+	)
+	return windows.Handle(f)
+}
+
+func getMemoryReport() (MemoryReport, error) {
+	var dst []Win32_PhysicalMemory
+	q := wmi.CreateQuery(&dst, "")
+	if err := wmi.Query(q, &dst); err != nil {
+		return MemoryReport{}, err
+	}
+
+	channels := make(map[string]bool)
+	speeds := make(map[uint32]bool)
+	var totalBytes uint64
+
+	reBank := regexp.MustCompile(`(?i)CHANNEL\s*([A-Z0-9]+)`)
+	reLoc := regexp.MustCompile(`(?i)DIMM_?([A-Z])\d`)
+
+	for _, d := range dst {
+		totalBytes += d.Capacity
+		if d.ConfiguredClockSpeed > 0 {
+			speeds[d.ConfiguredClockSpeed] = true
+		}
+		if m := reBank.FindStringSubmatch(d.BankLabel); len(m) > 1 {
+			channels[strings.ToUpper(m[1])] = true
+		} else if m := reLoc.FindStringSubmatch(d.DeviceLocator); len(m) > 1 {
+			channels[strings.ToUpper(m[1])] = true
+		} else if strings.TrimSpace(d.BankLabel) != "" {
+			channels[strings.TrimSpace(d.BankLabel)] = true
+		}
+	}
+
+	dual := len(channels) >= 2
+	mode := "Single-Channel"
+	if dual {
+		mode = fmt.Sprintf("Dual-Channel (%d channels)", len(channels))
+	} else if len(dst) == 0 {
+		mode = "Unknown"
+	}
+
+	var speedList []string
+	fast := len(speeds) > 0
+	for s := range speeds {
+		speedList = append(speedList, fmt.Sprintf("%d MT/s", s))
+		if s <= 2933 {
+			fast = false
+		}
+	}
+	if len(speedList) == 0 {
+		speedList = []string{"Unknown"}
+		fast = false
+	}
+
+	return MemoryReport{
+		ModeValue:     mode,
+		TotalValue:    fmt.Sprintf("%d GB", totalBytes/(1024*1024*1024)),
+		SpeedValue:    strings.Join(speedList, ", "),
+		IsDualChannel: dual,
+		IsFastSpeed:   fast,
+		DIMMs:         dst,
+	}, nil
+}
+
+func populateData() {
+	report, err := getMemoryReport()
+	if err != nil {
+		isDualChannel = false
+		isFastSpeed = false
+		currentDIMMs = nil
+		procSetWindowTextW.Call(uintptr(hwndMode), uintptr(unsafe.Pointer(toUTF16Ptr("WMI Error: "+err.Error()))))
+		procSetWindowTextW.Call(uintptr(hwndTotal), uintptr(unsafe.Pointer(toUTF16Ptr("-"))))
+		procSetWindowTextW.Call(uintptr(hwndSpeed), uintptr(unsafe.Pointer(toUTF16Ptr("-"))))
+		procSetWindowTextW.Call(uintptr(hwndOk), uintptr(unsafe.Pointer(toUTF16Ptr(""))))
+		procInvalidateRect.Call(uintptr(hwndMain), 0, 1)
+		return
+	}
+
+	isDualChannel = report.IsDualChannel
+	isFastSpeed = report.IsFastSpeed
+	currentDIMMs = report.DIMMs
+
+	procSetWindowTextW.Call(uintptr(hwndMode), uintptr(unsafe.Pointer(toUTF16Ptr(report.ModeValue))))
+	procSetWindowTextW.Call(uintptr(hwndTotal), uintptr(unsafe.Pointer(toUTF16Ptr(report.TotalValue))))
+	procSetWindowTextW.Call(uintptr(hwndSpeed), uintptr(unsafe.Pointer(toUTF16Ptr(report.SpeedValue))))
+
+	if isDualChannel && isFastSpeed {
+		procSetWindowTextW.Call(uintptr(hwndOk), uintptr(unsafe.Pointer(toUTF16Ptr("OK"))))
+	} else {
+		procSetWindowTextW.Call(uintptr(hwndOk), uintptr(unsafe.Pointer(toUTF16Ptr(""))))
+	}
+
+	procInvalidateRect.Call(uintptr(hwndMain), 0, 1)
+	procInvalidateRect.Call(uintptr(hwndMode), 0, 1)
+	procInvalidateRect.Call(uintptr(hwndTotal), 0, 1)
+	procInvalidateRect.Call(uintptr(hwndSpeed), 0, 1)
+	procInvalidateRect.Call(uintptr(hwndOk), 0, 1)
+
+	procSendMessageW.Call(uintptr(hwndListView), LVM_DELETEALLITEMS, 0, 0)
+
+	for i, d := range report.DIMMs {
+		gb := d.Capacity / (1024 * 1024 * 1024)
+		cols := []string{
+			strings.TrimSpace(d.DeviceLocator),
+			strings.TrimSpace(d.BankLabel),
+			fmt.Sprintf("%d GB", gb),
+			fmt.Sprintf("%d MT/s", d.Speed),
+			fmt.Sprintf("%d MT/s", d.ConfiguredClockSpeed),
+			strings.TrimSpace(d.PartNumber),
+		}
+
+		item := LVITEMW{
+			Mask:    LVIF_TEXT,
+			IItem:   int32(i),
+			PszText: toUTF16Ptr(cols[0]),
+		}
+		idx, _, _ := procSendMessageW.Call(uintptr(hwndListView), LVM_INSERTITEMW, 0, uintptr(unsafe.Pointer(&item)))
+
+		for c := 1; c < len(cols); c++ {
+			sub := LVITEMW{
+				ISubItem: int32(c),
+				PszText:  toUTF16Ptr(cols[c]),
+			}
+			procSendMessageW.Call(uintptr(hwndListView), LVM_SETITEMTEXTW, idx, uintptr(unsafe.Pointer(&sub)))
+		}
+	}
+}
+
+func layoutControls(w, h int32) {
+	if w < 260 {
+		return
+	}
+
+	const (
+		margin      = int32(14)
+		okBoxW      = int32(126)
+		okBoxH      = int32(94)
+		gap         = int32(16)
+		labelW      = int32(92)
+		labelGap    = int32(10)
+		rowH        = int32(26)
+		rowGap      = int32(8)
+		topY        = margin
+	)
+
+	// Big OK static inside left status box
+	procMoveWindow.Call(uintptr(hwndOk), uintptr(margin+4), uintptr(topY+4), uintptr(okBoxW-8), uintptr(okBoxH-8), 1)
+
+	// Right-side CrystalDiskInfo-style key/value rows
+	lblX := margin + okBoxW + gap
+	valBoxX := lblX + labelW + labelGap
+	valBoxW := w - valBoxX - margin
+	if valBoxW < 80 {
+		valBoxW = 80
+	}
+
+	y0 := topY
+	y1 := topY + rowH + rowGap
+	y2 := topY + 2*(rowH+rowGap)
+
+	procMoveWindow.Call(uintptr(hwndLblMode), uintptr(lblX), uintptr(y0), uintptr(labelW), uintptr(rowH), 1)
+	procMoveWindow.Call(uintptr(hwndMode), uintptr(valBoxX+8), uintptr(y0+2), uintptr(valBoxW-14), uintptr(rowH-4), 1)
+
+	procMoveWindow.Call(uintptr(hwndLblTotal), uintptr(lblX), uintptr(y1), uintptr(labelW), uintptr(rowH), 1)
+	procMoveWindow.Call(uintptr(hwndTotal), uintptr(valBoxX+8), uintptr(y1+2), uintptr(valBoxW-14), uintptr(rowH-4), 1)
+
+	procMoveWindow.Call(uintptr(hwndLblSpeed), uintptr(lblX), uintptr(y2), uintptr(labelW), uintptr(rowH), 1)
+	procMoveWindow.Call(uintptr(hwndSpeed), uintptr(valBoxX+8), uintptr(y2+2), uintptr(valBoxW-14), uintptr(rowH-4), 1)
+
+	// Bottom ListView table
+	lvTop := topY + okBoxH + margin
+	lvH := h - lvTop - margin
+	if lvH < 60 {
+		lvH = 60
+	}
+	procMoveWindow.Call(uintptr(hwndListView), uintptr(margin), uintptr(lvTop), uintptr(w-2*margin), uintptr(lvH), 1)
+}
+
+func drawBox(hdc windows.Handle, left, top, right, bottom int32, brush, pen windows.Handle) {
+	oldBrush, _, _ := procSelectObject.Call(uintptr(hdc), uintptr(brush))
+	oldPen, _, _ := procSelectObject.Call(uintptr(hdc), uintptr(pen))
+	procRoundRect.Call(uintptr(hdc), uintptr(left), uintptr(top), uintptr(right), uintptr(bottom), 6, 6)
+	procSelectObject.Call(uintptr(hdc), oldPen)
+	procSelectObject.Call(uintptr(hdc), oldBrush)
+}
+
+func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
+	switch msg {
+	case WM_CREATE:
+		hwndMain = hwnd
+		hInst, _, _ := procGetModuleHandleW.Call(0)
+
+		hFontUI = createSegoeFont(-14, FW_NORMAL)
+		hFontValue = createSegoeFont(-14, FW_SEMIBOLD)
+		hFontBigOk = createSegoeFont(-42, FW_BOLD)
+
+		bWhite, _, _ := procCreateSolidBrush.Call(COLOR_WHITE)
+		hBrushWhite = windows.Handle(bWhite)
+		bOk, _, _ := procCreateSolidBrush.Call(COLOR_OK_BG)
+		hBrushOkBg = windows.Handle(bOk)
+		pBorder, _, _ := procCreatePen.Call(PS_SOLID, 1, COLOR_BORDER)
+		hPenBorder = windows.Handle(pBorder)
+		pOkBorder, _, _ := procCreatePen.Call(PS_SOLID, 2, COLOR_OK_BORDER)
+		hPenOkBorder = windows.Handle(pOkBorder)
+
+		// Left big OK indicator
+		stOk, _, _ := procCreateWindowExW.Call(0,
+			uintptr(unsafe.Pointer(toUTF16Ptr("STATIC"))),
+			uintptr(unsafe.Pointer(toUTF16Ptr(""))),
+			WS_CHILD|WS_VISIBLE|SS_CENTER|SS_CENTERIMAGE,
+			0, 0, 0, 0, uintptr(hwnd), 0, hInst, 0)
+		hwndOk = windows.Handle(stOk)
+		procSendMessageW.Call(stOk, WM_SETFONT, uintptr(hFontBigOk), 1)
+
+		// Right-aligned labels
+		lblMode, _, _ := procCreateWindowExW.Call(0,
+			uintptr(unsafe.Pointer(toUTF16Ptr("STATIC"))),
+			uintptr(unsafe.Pointer(toUTF16Ptr("Mode"))),
+			WS_CHILD|WS_VISIBLE|SS_RIGHT|SS_CENTERIMAGE,
+			0, 0, 0, 0, uintptr(hwnd), 0, hInst, 0)
+		hwndLblMode = windows.Handle(lblMode)
+		procSendMessageW.Call(lblMode, WM_SETFONT, uintptr(hFontUI), 1)
+
+		lblTotal, _, _ := procCreateWindowExW.Call(0,
+			uintptr(unsafe.Pointer(toUTF16Ptr("STATIC"))),
+			uintptr(unsafe.Pointer(toUTF16Ptr("Total RAM"))),
+			WS_CHILD|WS_VISIBLE|SS_RIGHT|SS_CENTERIMAGE,
+			0, 0, 0, 0, uintptr(hwnd), 0, hInst, 0)
+		hwndLblTotal = windows.Handle(lblTotal)
+		procSendMessageW.Call(lblTotal, WM_SETFONT, uintptr(hFontUI), 1)
+
+		lblSpeed, _, _ := procCreateWindowExW.Call(0,
+			uintptr(unsafe.Pointer(toUTF16Ptr("STATIC"))),
+			uintptr(unsafe.Pointer(toUTF16Ptr("Active Speed"))),
+			WS_CHILD|WS_VISIBLE|SS_RIGHT|SS_CENTERIMAGE,
+			0, 0, 0, 0, uintptr(hwnd), 0, hInst, 0)
+		hwndLblSpeed = windows.Handle(lblSpeed)
+		procSendMessageW.Call(lblSpeed, WM_SETFONT, uintptr(hFontUI), 1)
+
+		// Value fields
+		stMode, _, _ := procCreateWindowExW.Call(0,
+			uintptr(unsafe.Pointer(toUTF16Ptr("STATIC"))),
+			uintptr(unsafe.Pointer(toUTF16Ptr("Loading..."))),
+			WS_CHILD|WS_VISIBLE|SS_LEFT|SS_CENTERIMAGE|SS_ENDELLIPSIS,
+			0, 0, 0, 0, uintptr(hwnd), 0, hInst, 0)
+		hwndMode = windows.Handle(stMode)
+		procSendMessageW.Call(stMode, WM_SETFONT, uintptr(hFontValue), 1)
+
+		stTotal, _, _ := procCreateWindowExW.Call(0,
+			uintptr(unsafe.Pointer(toUTF16Ptr("STATIC"))),
+			uintptr(unsafe.Pointer(toUTF16Ptr(""))),
+			WS_CHILD|WS_VISIBLE|SS_LEFT|SS_CENTERIMAGE|SS_ENDELLIPSIS,
+			0, 0, 0, 0, uintptr(hwnd), 0, hInst, 0)
+		hwndTotal = windows.Handle(stTotal)
+		procSendMessageW.Call(stTotal, WM_SETFONT, uintptr(hFontValue), 1)
+
+		stSpeed, _, _ := procCreateWindowExW.Call(0,
+			uintptr(unsafe.Pointer(toUTF16Ptr("STATIC"))),
+			uintptr(unsafe.Pointer(toUTF16Ptr(""))),
+			WS_CHILD|WS_VISIBLE|SS_LEFT|SS_CENTERIMAGE|SS_ENDELLIPSIS,
+			0, 0, 0, 0, uintptr(hwnd), 0, hInst, 0)
+		hwndSpeed = windows.Handle(stSpeed)
+		procSendMessageW.Call(stSpeed, WM_SETFONT, uintptr(hFontValue), 1)
+
+		// ListView control
+		lv, _, _ := procCreateWindowExW.Call(0,
+			uintptr(unsafe.Pointer(toUTF16Ptr("SysListView32"))),
+			0,
+			WS_CHILD|WS_VISIBLE|WS_BORDER|LVS_REPORT|LVS_SINGLESEL,
+			0, 0, 0, 0, uintptr(hwnd), 0, hInst, 0)
+		hwndListView = windows.Handle(lv)
+		procSendMessageW.Call(lv, WM_SETFONT, uintptr(hFontUI), 1)
+		procSendMessageW.Call(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT|LVS_EX_GRIDLINES|LVS_EX_DOUBLEBUFFER)
+
+		headers := []struct {
+			title string
+			width int32
+		}{
+			{"Slot (Locator)", 115},
+			{"Bank / Channel", 125},
+			{"Capacity", 80},
+			{"Rated Speed", 100},
+			{"Active Speed", 100},
+			{"Part Number", 180},
+		}
+		for i, h := range headers {
+			col := LVCOLUMNW{
+				Mask:    LVCF_FMT | LVCF_WIDTH | LVCF_TEXT,
+				Cx:      h.width,
+				PszText: toUTF16Ptr(h.title),
+			}
+			procSendMessageW.Call(lv, LVM_INSERTCOLUMNW, uintptr(i), uintptr(unsafe.Pointer(&col)))
+		}
+
+		var rc RECT
+		procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&rc)))
+		layoutControls(rc.Right-rc.Left, rc.Bottom-rc.Top)
+		populateData()
+		return 0
+
+	case WM_PAINT:
+		var ps PAINTSTRUCT
+		hdc, _, _ := procBeginPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
+
+		var rc RECT
+		procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&rc)))
+		w := rc.Right - rc.Left
+
+		const (
+			margin   = int32(14)
+			okBoxW   = int32(126)
+			okBoxH   = int32(94)
+			gap      = int32(16)
+			labelW   = int32(92)
+			labelGap = int32(10)
+			rowH     = int32(26)
+			rowGap   = int32(8)
+			topY     = margin
+		)
+
+		// Draw CrystalDiskInfo-style left status box
+		if isDualChannel && isFastSpeed {
+			drawBox(windows.Handle(hdc), margin, topY, margin+okBoxW, topY+okBoxH, hBrushOkBg, hPenOkBorder)
+		} else {
+			drawBox(windows.Handle(hdc), margin, topY, margin+okBoxW, topY+okBoxH, hBrushWhite, hPenBorder)
+		}
+
+		// Draw flat white bordered boxes behind each value field
+		valBoxX := margin + okBoxW + gap + labelW + labelGap
+		valBoxRight := w - margin
+		if valBoxRight > valBoxX+40 {
+			for i := int32(0); i < 3; i++ {
+				y := topY + i*(rowH+rowGap)
+				drawBox(windows.Handle(hdc), valBoxX, y, valBoxRight, y+rowH, hBrushWhite, hPenBorder)
+			}
+		}
+
+		procEndPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
+		return 0
+
+	case WM_CTLCOLORSTATIC:
+		hdc := wParam
+		ctrl := windows.Handle(lParam)
+
+		switch ctrl {
+		case hwndLblMode, hwndLblTotal, hwndLblSpeed:
+			procSetBkColor.Call(hdc, COLOR_BG)
+			procSetTextColor.Call(hdc, COLOR_LABEL)
+			return uintptr(hBrushBg)
+
+		case hwndOk:
+			if isDualChannel && isFastSpeed {
+				procSetBkColor.Call(hdc, COLOR_OK_BG)
+				procSetTextColor.Call(hdc, COLOR_GREEN)
+				return uintptr(hBrushOkBg)
+			}
+			procSetBkColor.Call(hdc, COLOR_WHITE)
+			procSetTextColor.Call(hdc, COLOR_LABEL)
+			return uintptr(hBrushWhite)
+
+		case hwndMode:
+			procSetBkColor.Call(hdc, COLOR_WHITE)
+			if isDualChannel {
+				procSetTextColor.Call(hdc, COLOR_GREEN)
+			} else {
+				procSetTextColor.Call(hdc, COLOR_TEXT)
+			}
+			return uintptr(hBrushWhite)
+
+		case hwndSpeed:
+			procSetBkColor.Call(hdc, COLOR_WHITE)
+			if isFastSpeed {
+				procSetTextColor.Call(hdc, COLOR_GREEN)
+			} else {
+				procSetTextColor.Call(hdc, COLOR_TEXT)
+			}
+			return uintptr(hBrushWhite)
+
+		case hwndTotal:
+			procSetBkColor.Call(hdc, COLOR_WHITE)
+			procSetTextColor.Call(hdc, COLOR_TEXT)
+			return uintptr(hBrushWhite)
+		}
+
+	case WM_NOTIFY:
+		nmhdr := (*NMHDR)(unsafe.Pointer(lParam))
+		if nmhdr.HwndFrom == hwndListView && nmhdr.Code == NM_CUSTOMDRAW {
+			lvcd := (*NMLVCUSTOMDRAW)(unsafe.Pointer(lParam))
+			switch lvcd.Nmcd.DwDrawStage {
+			case CDDS_PREPAINT:
+				return CDRF_NOTIFYITEMDRAW
+			case CDDS_ITEMPREPAINT:
+				return CDRF_NOTIFYSUBITEMDRAW
+			case CDDS_SUBITEM | CDDS_ITEMPREPAINT:
+				row := int(lvcd.Nmcd.DwItemSpec)
+				if row%2 == 1 {
+					lvcd.ClrTextBk = COLOR_ROW_ALT
+				} else {
+					lvcd.ClrTextBk = COLOR_WHITE
+				}
+
+				if lvcd.ISubItem == 4 && row >= 0 && row < len(currentDIMMs) && currentDIMMs[row].ConfiguredClockSpeed > 2933 {
+					lvcd.ClrText = COLOR_GREEN
+				} else {
+					lvcd.ClrText = COLOR_TEXT
+				}
+				return CDRF_NEWFONT
+			}
+		}
+		return 0
+
+	case WM_SIZE:
+		var rc RECT
+		procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&rc)))
+		layoutControls(rc.Right-rc.Left, rc.Bottom-rc.Top)
+		procInvalidateRect.Call(uintptr(hwnd), 0, 1)
+		return 0
+
+	case WM_DESTROY:
+		for _, obj := range []windows.Handle{
+			hFontUI, hFontValue, hFontBigOk,
+			hBrushWhite, hBrushOkBg, hPenBorder, hPenOkBorder,
+		} {
+			if obj != 0 {
+				procDeleteObject.Call(uintptr(obj))
+			}
+		}
+		procPostQuitMessage.Call(0)
+		return 0
+	}
+
+	ret, _, _ := procDefWindowProcW.Call(uintptr(hwnd), uintptr(msg), wParam, lParam)
+	return ret
+}
+
+func main() {
+	runtime.LockOSThread()
+
+	procSetProcessDPIAware.Call(0)
+
+	icc := INITCOMMONCONTROLSEX{
+		DwSize: uint32(unsafe.Sizeof(INITCOMMONCONTROLSEX{})),
+		DwICC:  ICC_LISTVIEW_CLASSES,
+	}
+	procInitCommonControlsEx.Call(uintptr(unsafe.Pointer(&icc)))
+
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	cursor, _, _ := procLoadCursorW.Call(0, IDC_ARROW)
+	className := toUTF16Ptr("NativeRamInspectorWnd")
+
+	bgBrush, _, _ := procCreateSolidBrush.Call(COLOR_BG)
+	hBrushBg = windows.Handle(bgBrush)
+	defer procDeleteObject.Call(uintptr(hBrushBg))
+
+	wc := WNDCLASSEXW{
+		CbSize:        uint32(unsafe.Sizeof(WNDCLASSEXW{})),
+		LpfnWndProc:   syscall.NewCallback(wndProc),
+		HInstance:     windows.Handle(hInst),
+		HCursor:       windows.Handle(cursor),
+		HbrBackground: hBrushBg,
+		LpszClassName: className,
+	}
+	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+
+	hwnd, _, _ := procCreateWindowExW.Call(
+		0,
+		uintptr(unsafe.Pointer(className)),
+		uintptr(unsafe.Pointer(toUTF16Ptr("RAM & Channel Inspector"))),
+		WS_OVERLAPPEDWINDOW|WS_VISIBLE|WS_CLIPCHILDREN,
+		200, 200, 748, 410,
+		0, 0, hInst, 0,
+	)
+
+	procShowWindow.Call(hwnd, SW_SHOW)
+	procUpdateWindow.Call(hwnd)
+
+	var msg MSG
+	for {
+		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
+		if int32(ret) <= 0 {
+			break
+		}
+		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
+	}
+}
