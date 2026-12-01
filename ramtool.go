@@ -270,8 +270,8 @@ func createSegoeFont(height int32, weight uintptr) windows.Handle {
 	return windows.Handle(f)
 }
 
-func isSpeedWithinRated(active, rated uint32) bool {
-	if active == 0 || rated == 0 {
+func isSpeedOK(active, rated uint32) bool {
+	if active < 2933 || rated == 0 {
 		return false
 	}
 	a := uint64(active) * 10
@@ -299,7 +299,7 @@ func getMemoryReport() (MemoryReport, error) {
 		if d.ConfiguredClockSpeed > 0 {
 			speeds[d.ConfiguredClockSpeed] = true
 		}
-		if !isSpeedWithinRated(d.ConfiguredClockSpeed, d.Speed) {
+		if !isSpeedOK(d.ConfiguredClockSpeed, d.Speed) {
 			fast = false
 		}
 		if m := reBank.FindStringSubmatch(d.BankLabel); len(m) > 1 {
@@ -676,7 +676,7 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 				}
 
 				if lvcd.ISubItem == 4 && row >= 0 && row < len(currentDIMMs) &&
-					isSpeedWithinRated(currentDIMMs[row].ConfiguredClockSpeed, currentDIMMs[row].Speed) {
+					isSpeedOK(currentDIMMs[row].ConfiguredClockSpeed, currentDIMMs[row].Speed) {
 					lvcd.ClrText = COLOR_GREEN
 				} else {
 					lvcd.ClrText = COLOR_TEXT
