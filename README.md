@@ -2,6 +2,9 @@
 
 A lightweight native Windows GUI utility written in Go to inspect installed RAM, channel mode, and memory speeds via WMI (`Win32_PhysicalMemory`), with an automatic PowerShell `Get-CimInstance` fallback if WMI is unavailable.
 
+<img height="300" alt="image" src="https://github.com/user-attachments/assets/2f038a09-d0ba-4537-b3db-63b716b88eb7" />
+
+
 ## Features
 
 - **Summary overview**: Displays channel mode (`Single-Channel` / `Dual-Channel`), total installed RAM, and active memory speed(s).
