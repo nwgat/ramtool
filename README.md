@@ -1,1 +1,36 @@
 # ramtool
+
+A lightweight native Windows GUI utility written in Go to inspect installed RAM, channel mode, and memory speeds via WMI (`Win32_PhysicalMemory`).
+
+## Features
+
+- **Summary overview**: Displays channel mode (`Single-Channel` / `Dual-Channel`), total installed RAM, and active memory speed(s).
+- **Per-DIMM breakdown**: Lists each installed module with Slot (Locator), Bank / Channel, Capacity, Rated Speed, Active Speed, and Part Number.
+- **Health / status indicators**:
+  - **Mode** turns green when running in Dual-Channel (2 or more channels).
+  - **Active Speed** (per-DIMM and summary) turns green when the active clock speed is within **±10%** of the module's rated speed.
+  - **OK** status card turns green when Dual-Channel is active and all DIMMs are running within ±10% of their rated speed.
+- **Native Win32 GUI**: No external GUI framework dependencies and no console/terminal window on startup.
+
+## Requirements
+
+- Windows
+- Go (see `go.mod`)
+
+## Build
+
+Build as a Windows GUI executable (no console window):
+
+```sh
+go build -ldflags="-H=windowsgui" -o ramtool.exe .
+```
+
+To cross-compile from Linux or macOS:
+
+```sh
+GOOS=windows GOARCH=amd64 go build -ldflags="-H=windowsgui" -o ramtool.exe .
+```
+
+## License
+
+Licensed under the [GNU General Public License v3.0](LICENSE).

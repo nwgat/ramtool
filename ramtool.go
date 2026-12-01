@@ -37,6 +37,7 @@ var (
 	procEndPaint             = user32.NewProc("EndPaint")
 	procSetProcessDPIAware   = user32.NewProc("SetProcessDPIAware")
 	procGetModuleHandleW     = kernel32.NewProc("GetModuleHandleW")
+	procFreeConsole          = kernel32.NewProc("FreeConsole")
 	procSetTextColor         = gdi32.NewProc("SetTextColor")
 	procSetBkColor           = gdi32.NewProc("SetBkColor")
 	procCreateFontW          = gdi32.NewProc("CreateFontW")
@@ -269,6 +270,15 @@ func createSegoeFont(height int32, weight uintptr) windows.Handle {
 	return windows.Handle(f)
 }
 
+func isSpeedWithinRated(active, rated uint32) bool {
+	if active == 0 || rated == 0 {
+		return false
+	}
+	a := uint64(active) * 10
+	r := uint64(rated)
+	return a >= r*9 && a <= r*11
+}
+
 func getMemoryReport() (MemoryReport, error) {
 	var dst []Win32_PhysicalMemory
 	q := wmi.CreateQuery(&dst, "")
@@ -283,10 +293,14 @@ func getMemoryReport() (MemoryReport, error) {
 	reBank := regexp.MustCompile(`(?i)CHANNEL\s*([A-Z0-9]+)`)
 	reLoc := regexp.MustCompile(`(?i)DIMM_?([A-Z])\d`)
 
+	fast := len(dst) > 0
 	for _, d := range dst {
 		totalBytes += d.Capacity
 		if d.ConfiguredClockSpeed > 0 {
 			speeds[d.ConfiguredClockSpeed] = true
+		}
+		if !isSpeedWithinRated(d.ConfiguredClockSpeed, d.Speed) {
+			fast = false
 		}
 		if m := reBank.FindStringSubmatch(d.BankLabel); len(m) > 1 {
 			channels[strings.ToUpper(m[1])] = true
@@ -306,12 +320,8 @@ func getMemoryReport() (MemoryReport, error) {
 	}
 
 	var speedList []string
-	fast := len(speeds) > 0
 	for s := range speeds {
 		speedList = append(speedList, fmt.Sprintf("%d MT/s", s))
-		if s <= 2933 {
-			fast = false
-		}
 	}
 	if len(speedList) == 0 {
 		speedList = []string{"Unknown"}
@@ -665,7 +675,8 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 					lvcd.ClrTextBk = COLOR_WHITE
 				}
 
-				if lvcd.ISubItem == 4 && row >= 0 && row < len(currentDIMMs) && currentDIMMs[row].ConfiguredClockSpeed > 2933 {
+				if lvcd.ISubItem == 4 && row >= 0 && row < len(currentDIMMs) &&
+					isSpeedWithinRated(currentDIMMs[row].ConfiguredClockSpeed, currentDIMMs[row].Speed) {
 					lvcd.ClrText = COLOR_GREEN
 				} else {
 					lvcd.ClrText = COLOR_TEXT
@@ -700,6 +711,7 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 }
 
 func main() {
+	procFreeConsole.Call()
 	runtime.LockOSThread()
 
 	procSetProcessDPIAware.Call(0)
