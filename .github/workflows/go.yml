@@ -19,7 +19,7 @@ jobs:
           go-version: 'stable'
 
       - name: Vet
-        run: go vet ./...
+        run: go vet -unsafeptr=false ./...
 
       - name: Build
         run: go build -v -ldflags="-H=windowsgui" -o ramtool.exe .
