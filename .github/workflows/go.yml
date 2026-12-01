@@ -5,7 +5,17 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  release:
+    types: [ published ]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional existing release tag to attach binaries to (e.g. 1.0)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -21,14 +31,34 @@ jobs:
       - name: Vet
         run: go vet -unsafeptr=false ./...
 
-      - name: Build
-        run: go build -v -ldflags="-H=windowsgui" -o ramtool.exe .
-
       - name: Test
         run: go test -v ./...
 
-      - name: Upload artifact
+      - name: Build Windows amd64
+        env:
+          CGO_ENABLED: 0
+          GOOS: windows
+          GOARCH: amd64
+        run: go build -v -ldflags="-H=windowsgui -s -w" -o ramtool-windows-amd64.exe .
+
+      - name: Build Windows arm64
+        env:
+          CGO_ENABLED: 0
+          GOOS: windows
+          GOARCH: arm64
+        run: go build -v -ldflags="-H=windowsgui -s -w" -o ramtool-windows-arm64.exe .
+
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ramtool-windows-amd64
-          path: ramtool.exe
+          name: ramtool-windows
+          path: |
+            ramtool-windows-amd64.exe
+            ramtool-windows-arm64.exe
+
+      - name: Upload release assets
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: gh release upload "$env:RELEASE_TAG" ramtool-windows-amd64.exe ramtool-windows-arm64.exe --clobber
