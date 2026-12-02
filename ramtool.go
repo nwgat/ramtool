@@ -285,6 +285,13 @@ func isSpeedOK(active, rated uint32) bool {
 	return a >= r*9 && a <= r*11
 }
 
+func ratedSpeed(d Win32_PhysicalMemory) uint32 {
+	if decoded, ok := decodePartNumberSpeed(d.PartNumber); ok {
+		return decoded
+	}
+	return d.Speed
+}
+
 func queryPhysicalMemoryCIM() ([]Win32_PhysicalMemory, error) {
 	const psScript = `Get-CimInstance -ClassName Win32_PhysicalMemory -ErrorAction Stop | Select-Object DeviceLocator,BankLabel,Capacity,Speed,ConfiguredClockSpeed,PartNumber | ConvertTo-Json -Compress`
 
@@ -365,7 +372,7 @@ func getMemoryReport() (MemoryReport, error) {
 		if d.ConfiguredClockSpeed > 0 {
 			speeds[d.ConfiguredClockSpeed] = true
 		}
-		if !isSpeedOK(d.ConfiguredClockSpeed, d.Speed) {
+		if !isSpeedOK(d.ConfiguredClockSpeed, ratedSpeed(d)) {
 			fast = false
 		}
 		if m := reBank.FindStringSubmatch(d.BankLabel); len(m) > 1 {
@@ -446,7 +453,7 @@ func populateData() {
 			strings.TrimSpace(d.DeviceLocator),
 			strings.TrimSpace(d.BankLabel),
 			fmt.Sprintf("%d GB", gb),
-			fmt.Sprintf("%d MT/s", d.Speed),
+			fmt.Sprintf("%d MT/s", ratedSpeed(d)),
 			fmt.Sprintf("%d MT/s", d.ConfiguredClockSpeed),
 			strings.TrimSpace(d.PartNumber),
 		}
@@ -742,7 +749,7 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 				}
 
 				if lvcd.ISubItem == 4 && row >= 0 && row < len(currentDIMMs) &&
-					isSpeedOK(currentDIMMs[row].ConfiguredClockSpeed, currentDIMMs[row].Speed) {
+					isSpeedOK(currentDIMMs[row].ConfiguredClockSpeed, ratedSpeed(currentDIMMs[row])) {
 					lvcd.ClrText = COLOR_GREEN
 				} else {
 					lvcd.ClrText = COLOR_TEXT

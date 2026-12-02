@@ -9,7 +9,7 @@ A lightweight native Windows GUI utility written in Go to inspect installed RAM,
 ## Features
 
 - **Summary overview**: Displays channel mode (`Single-Channel` / `Dual-Channel`), total installed RAM, and active memory speed(s).
-- **Per-DIMM breakdown**: Lists each installed module with Slot (Locator), Bank / Channel, Capacity, Rated Speed, Active Speed, and Part Number.
+- **Per-DIMM breakdown**: Lists each installed module with Slot (Locator), Bank / Channel, Capacity, Rated Speed (decoded from the DIMM part number for major vendors with automatic fallback to WMI `Speed`), Active Speed, and Part Number.
 - **Health / status indicators**:
   - **Mode** turns green when running in Dual-Channel (2 or more channels).
   - **Active Speed** (per-DIMM and summary) turns green when the active clock speed is **2933 MT/s or above** and within **±10%** of the module's rated speed.
