@@ -13,7 +13,7 @@ A lightweight native Windows GUI utility written in Go to inspect installed RAM,
 - **Health / status indicators**:
   - **Mode** turns green when running in Dual-Channel (2 or more channels).
   - **Active Speed** (per-DIMM and summary) turns green when the active clock speed is **2933 MT/s or above** and within **±10%** of the module's rated speed.
-  - **OK** status card turns green when Dual-Channel is active and all DIMMs are running at **2933 MT/s or above** and within ±10% of their rated speed.
+  - **Status card** shows a green **OK** when Dual-Channel is active and all DIMMs are running at **2933 MT/s or above** and within ±10% of their rated speed; otherwise it shows a red **X** with a `"not running at optimal settings"` hover tooltip.
 - **Native Win32 GUI**: No external GUI framework dependencies and no console/terminal window on startup.
 
 ## Requirements

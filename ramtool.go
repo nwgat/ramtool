@@ -56,6 +56,7 @@ var (
 
 const (
 	WS_OVERLAPPEDWINDOW = 0x00CF0000
+	WS_POPUP            = 0x80000000
 	WS_VISIBLE          = 0x10000000
 	WS_CHILD            = 0x40000000
 	WS_BORDER           = 0x00800000
@@ -64,6 +65,7 @@ const (
 	SS_LEFT        = 0x00000000
 	SS_CENTER      = 0x00000001
 	SS_RIGHT       = 0x00000002
+	SS_NOTIFY      = 0x00000100
 	SS_CENTERIMAGE = 0x00000200
 	SS_ENDELLIPSIS = 0x00004000
 
@@ -74,6 +76,7 @@ const (
 	WM_SETFONT        = 0x0030
 	WM_NOTIFY         = 0x004E
 	WM_CTLCOLORSTATIC = 0x0138
+	WM_USER           = 0x0400
 
 	SW_SHOW   = 5
 	IDC_ARROW = 32512
@@ -86,15 +89,18 @@ const (
 	PS_SOLID          = 0
 
 	// CrystalDiskInfo-inspired light palette (Win32 COLORREF: 0x00BBGGRR)
-	COLOR_BG        = 0x00F9F5F2 // #F2F5F9 cool light gray canvas
-	COLOR_WHITE     = 0x00FFFFFF // #FFFFFF field & card background
-	COLOR_BORDER    = 0x00E1D7CC // #CCD7E1 crisp muted border
-	COLOR_LABEL     = 0x0077655A // #5A6577 muted label text
-	COLOR_TEXT      = 0x0037291F // #1F2937 primary dark text
-	COLOR_GREEN     = 0x00368A13 // #138A36 status green text
-	COLOR_OK_BG     = 0x00EAF6EC // #ECF6EA soft green OK card fill
-	COLOR_OK_BORDER = 0x006BC27A // #7AC26B soft green OK card border
-	COLOR_ROW_ALT   = 0x00FCF8F4 // #F4F8FC subtle zebra striping
+	COLOR_BG         = 0x00F9F5F2 // #F2F5F9 cool light gray canvas
+	COLOR_WHITE      = 0x00FFFFFF // #FFFFFF field & card background
+	COLOR_BORDER     = 0x00E1D7CC // #CCD7E1 crisp muted border
+	COLOR_LABEL      = 0x0077655A // #5A6577 muted label text
+	COLOR_TEXT       = 0x0037291F // #1F2937 primary dark text
+	COLOR_GREEN      = 0x00368A13 // #138A36 status green text
+	COLOR_OK_BG      = 0x00EAF6EC // #ECF6EA soft green OK card fill
+	COLOR_OK_BORDER  = 0x006BC27A // #7AC26B soft green OK card border
+	COLOR_RED        = 0x002626DC // #DC2626 status red text
+	COLOR_BAD_BG     = 0x00ECECFD // #FDECEC soft red warning card fill
+	COLOR_BAD_BORDER = 0x007A7AE0 // #E07A7A soft red warning card border
+	COLOR_ROW_ALT    = 0x00FCF8F4 // #F4F8FC subtle zebra striping
 
 	LVS_REPORT                   = 0x0001
 	LVS_SINGLESEL                = 0x0004
@@ -123,7 +129,16 @@ const (
 	CDRF_NOTIFYITEMDRAW   = 0x00000020
 	CDRF_NOTIFYSUBITEMDRAW = 0x00000020
 
+	// Tooltip constants
+	TTS_ALWAYSTIP = 0x01
+	TTS_NOPREFIX  = 0x02
+	TTF_IDISHWND  = 0x0001
+	TTF_SUBCLASS  = 0x0010
+	TTM_ACTIVATE  = WM_USER + 1
+	TTM_ADDTOOLW  = WM_USER + 50
+
 	ICC_LISTVIEW_CLASSES = 0x00000001
+	ICC_BAR_CLASSES      = 0x00000004
 	CREATE_NO_WINDOW     = 0x08000000
 )
 
@@ -214,6 +229,17 @@ type NMLVCUSTOMDRAW struct {
 	ISubItem  int32
 }
 
+type TOOLINFOW struct {
+	CbSize   uint32
+	UFlags   uint32
+	Hwnd     windows.Handle
+	UId      uintptr
+	Rect     RECT
+	Hinst    windows.Handle
+	LpszText *uint16
+	LParam   uintptr
+}
+
 type Win32_PhysicalMemory struct {
 	DeviceLocator        string
 	BankLabel            string
@@ -241,17 +267,20 @@ var (
 	hwndTotal    windows.Handle
 	hwndSpeed    windows.Handle
 	hwndOk       windows.Handle
+	hwndTooltip  windows.Handle
 	hwndListView windows.Handle
 
 	hFontUI    windows.Handle
 	hFontValue windows.Handle
 	hFontBigOk windows.Handle
 
-	hBrushBg       windows.Handle
-	hBrushWhite    windows.Handle
-	hBrushOkBg     windows.Handle
-	hPenBorder     windows.Handle
-	hPenOkBorder   windows.Handle
+	hBrushBg      windows.Handle
+	hBrushWhite   windows.Handle
+	hBrushOkBg    windows.Handle
+	hBrushBadBg   windows.Handle
+	hPenBorder    windows.Handle
+	hPenOkBorder  windows.Handle
+	hPenBadBorder windows.Handle
 
 	isDualChannel bool
 	isFastSpeed   bool
@@ -420,8 +449,12 @@ func populateData() {
 		procSetWindowTextW.Call(uintptr(hwndMode), uintptr(unsafe.Pointer(toUTF16Ptr("Query Error: "+err.Error()))))
 		procSetWindowTextW.Call(uintptr(hwndTotal), uintptr(unsafe.Pointer(toUTF16Ptr("-"))))
 		procSetWindowTextW.Call(uintptr(hwndSpeed), uintptr(unsafe.Pointer(toUTF16Ptr("-"))))
-		procSetWindowTextW.Call(uintptr(hwndOk), uintptr(unsafe.Pointer(toUTF16Ptr(""))))
+		procSetWindowTextW.Call(uintptr(hwndOk), uintptr(unsafe.Pointer(toUTF16Ptr("X"))))
+		if hwndTooltip != 0 {
+			procSendMessageW.Call(uintptr(hwndTooltip), TTM_ACTIVATE, 1, 0)
+		}
 		procInvalidateRect.Call(uintptr(hwndMain), 0, 1)
+		procInvalidateRect.Call(uintptr(hwndOk), 0, 1)
 		return
 	}
 
@@ -435,8 +468,14 @@ func populateData() {
 
 	if isDualChannel && isFastSpeed {
 		procSetWindowTextW.Call(uintptr(hwndOk), uintptr(unsafe.Pointer(toUTF16Ptr("OK"))))
+		if hwndTooltip != 0 {
+			procSendMessageW.Call(uintptr(hwndTooltip), TTM_ACTIVATE, 0, 0)
+		}
 	} else {
-		procSetWindowTextW.Call(uintptr(hwndOk), uintptr(unsafe.Pointer(toUTF16Ptr(""))))
+		procSetWindowTextW.Call(uintptr(hwndOk), uintptr(unsafe.Pointer(toUTF16Ptr("X"))))
+		if hwndTooltip != 0 {
+			procSendMessageW.Call(uintptr(hwndTooltip), TTM_ACTIVATE, 1, 0)
+		}
 	}
 
 	procInvalidateRect.Call(uintptr(hwndMain), 0, 1)
@@ -547,19 +586,42 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		hBrushWhite = windows.Handle(bWhite)
 		bOk, _, _ := procCreateSolidBrush.Call(COLOR_OK_BG)
 		hBrushOkBg = windows.Handle(bOk)
+		bBad, _, _ := procCreateSolidBrush.Call(COLOR_BAD_BG)
+		hBrushBadBg = windows.Handle(bBad)
 		pBorder, _, _ := procCreatePen.Call(PS_SOLID, 1, COLOR_BORDER)
 		hPenBorder = windows.Handle(pBorder)
 		pOkBorder, _, _ := procCreatePen.Call(PS_SOLID, 2, COLOR_OK_BORDER)
 		hPenOkBorder = windows.Handle(pOkBorder)
+		pBadBorder, _, _ := procCreatePen.Call(PS_SOLID, 2, COLOR_BAD_BORDER)
+		hPenBadBorder = windows.Handle(pBadBorder)
 
-		// Left big OK indicator
+		// Left big OK / X indicator (SS_NOTIFY required for hover tooltip)
 		stOk, _, _ := procCreateWindowExW.Call(0,
 			uintptr(unsafe.Pointer(toUTF16Ptr("STATIC"))),
 			uintptr(unsafe.Pointer(toUTF16Ptr(""))),
-			WS_CHILD|WS_VISIBLE|SS_CENTER|SS_CENTERIMAGE,
+			WS_CHILD|WS_VISIBLE|SS_CENTER|SS_CENTERIMAGE|SS_NOTIFY,
 			0, 0, 0, 0, uintptr(hwnd), 0, hInst, 0)
 		hwndOk = windows.Handle(stOk)
 		procSendMessageW.Call(stOk, WM_SETFONT, uintptr(hFontBigOk), 1)
+
+		// Tooltip for non-optimal status hover
+		tt, _, _ := procCreateWindowExW.Call(0,
+			uintptr(unsafe.Pointer(toUTF16Ptr("tooltips_class32"))),
+			0,
+			WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,
+			0, 0, 0, 0, uintptr(hwnd), 0, hInst, 0)
+		hwndTooltip = windows.Handle(tt)
+		if hwndTooltip != 0 {
+			ti := TOOLINFOW{
+				CbSize:   uint32(unsafe.Sizeof(TOOLINFOW{})),
+				UFlags:   TTF_IDISHWND | TTF_SUBCLASS,
+				Hwnd:     hwnd,
+				UId:      uintptr(hwndOk),
+				LpszText: toUTF16Ptr("not running at optimal settings"),
+			}
+			procSendMessageW.Call(uintptr(hwndTooltip), TTM_ADDTOOLW, 0, uintptr(unsafe.Pointer(&ti)))
+			procSendMessageW.Call(uintptr(hwndTooltip), TTM_ACTIVATE, 0, 0)
+		}
 
 		// Right-aligned labels
 		lblMode, _, _ := procCreateWindowExW.Call(0,
@@ -671,7 +733,7 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		if isDualChannel && isFastSpeed {
 			drawBox(windows.Handle(hdc), margin, topY, margin+okBoxW, topY+okBoxH, hBrushOkBg, hPenOkBorder)
 		} else {
-			drawBox(windows.Handle(hdc), margin, topY, margin+okBoxW, topY+okBoxH, hBrushWhite, hPenBorder)
+			drawBox(windows.Handle(hdc), margin, topY, margin+okBoxW, topY+okBoxH, hBrushBadBg, hPenBadBorder)
 		}
 
 		// Draw flat white bordered boxes behind each value field
@@ -703,9 +765,9 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 				procSetTextColor.Call(hdc, COLOR_GREEN)
 				return uintptr(hBrushOkBg)
 			}
-			procSetBkColor.Call(hdc, COLOR_WHITE)
-			procSetTextColor.Call(hdc, COLOR_LABEL)
-			return uintptr(hBrushWhite)
+			procSetBkColor.Call(hdc, COLOR_BAD_BG)
+			procSetTextColor.Call(hdc, COLOR_RED)
+			return uintptr(hBrushBadBg)
 
 		case hwndMode:
 			procSetBkColor.Call(hdc, COLOR_WHITE)
@@ -769,7 +831,8 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 	case WM_DESTROY:
 		for _, obj := range []windows.Handle{
 			hFontUI, hFontValue, hFontBigOk,
-			hBrushWhite, hBrushOkBg, hPenBorder, hPenOkBorder,
+			hBrushWhite, hBrushOkBg, hBrushBadBg,
+			hPenBorder, hPenOkBorder, hPenBadBorder,
 		} {
 			if obj != 0 {
 				procDeleteObject.Call(uintptr(obj))
@@ -791,7 +854,7 @@ func main() {
 
 	icc := INITCOMMONCONTROLSEX{
 		DwSize: uint32(unsafe.Sizeof(INITCOMMONCONTROLSEX{})),
-		DwICC:  ICC_LISTVIEW_CLASSES,
+		DwICC:  ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES,
 	}
 	procInitCommonControlsEx.Call(uintptr(unsafe.Pointer(&icc)))
 
