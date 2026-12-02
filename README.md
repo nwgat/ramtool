@@ -5,6 +5,10 @@ A lightweight native Windows GUI utility written in Go to inspect installed RAM,
 
 <img height="300" alt="image" src="https://github.com/user-attachments/assets/2f038a09-d0ba-4537-b3db-63b716b88eb7" />
 
+# Explanation
+
+**OK** everything is running as it should
+**X** your not running in dual channel or your speed is wrong
 
 ## Features
 
