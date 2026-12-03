@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
-	"regexp"
 	"runtime"
 	"strings"
 	"syscall"
@@ -94,13 +93,16 @@ const (
 	COLOR_BORDER     = 0x00E1D7CC // #CCD7E1 crisp muted border
 	COLOR_LABEL      = 0x0077655A // #5A6577 muted label text
 	COLOR_TEXT       = 0x0037291F // #1F2937 primary dark text
-	COLOR_GREEN      = 0x00368A13 // #138A36 status green text
-	COLOR_OK_BG      = 0x00EAF6EC // #ECF6EA soft green OK card fill
-	COLOR_OK_BORDER  = 0x006BC27A // #7AC26B soft green OK card border
-	COLOR_RED        = 0x002626DC // #DC2626 status red text
-	COLOR_BAD_BG     = 0x00ECECFD // #FDECEC soft red warning card fill
-	COLOR_BAD_BORDER = 0x007A7AE0 // #E07A7A soft red warning card border
-	COLOR_ROW_ALT    = 0x00FCF8F4 // #F4F8FC subtle zebra striping
+	COLOR_GREEN       = 0x00368A13 // #138A36 status green text
+	COLOR_OK_BG       = 0x00EAF6EC // #ECF6EA soft green OK card fill
+	COLOR_OK_BORDER   = 0x006BC27A // #7AC26B soft green OK card border
+	COLOR_ORANGE      = 0x00025FD9 // #D95F02 status orange text
+	COLOR_WARN_BG     = 0x00E0F3FF // #FFF3E0 soft orange warning card fill
+	COLOR_WARN_BORDER = 0x004C9BE6 // #E69B4C soft orange warning card border
+	COLOR_RED         = 0x002626DC // #DC2626 status red text
+	COLOR_BAD_BG      = 0x00ECECFD // #FDECEC soft red warning card fill
+	COLOR_BAD_BORDER  = 0x007A7AE0 // #E07A7A soft red warning card border
+	COLOR_ROW_ALT     = 0x00FCF8F4 // #F4F8FC subtle zebra striping
 
 	LVS_REPORT                   = 0x0001
 	LVS_SINGLESEL                = 0x0004
@@ -130,12 +132,13 @@ const (
 	CDRF_NOTIFYSUBITEMDRAW = 0x00000020
 
 	// Tooltip constants
-	TTS_ALWAYSTIP = 0x01
-	TTS_NOPREFIX  = 0x02
-	TTF_IDISHWND  = 0x0001
-	TTF_SUBCLASS  = 0x0010
-	TTM_ACTIVATE  = WM_USER + 1
-	TTM_ADDTOOLW  = WM_USER + 50
+	TTS_ALWAYSTIP      = 0x01
+	TTS_NOPREFIX       = 0x02
+	TTF_IDISHWND       = 0x0001
+	TTF_SUBCLASS       = 0x0010
+	TTM_ACTIVATE       = WM_USER + 1
+	TTM_ADDTOOLW       = WM_USER + 50
+	TTM_UPDATETIPTEXTW = WM_USER + 57
 
 	ICC_LISTVIEW_CLASSES = 0x00000001
 	ICC_BAR_CLASSES      = 0x00000004
@@ -240,24 +243,6 @@ type TOOLINFOW struct {
 	LParam   uintptr
 }
 
-type Win32_PhysicalMemory struct {
-	DeviceLocator        string
-	BankLabel            string
-	Capacity             uint64
-	Speed                uint32
-	ConfiguredClockSpeed uint32
-	PartNumber           string
-}
-
-type MemoryReport struct {
-	ModeValue     string
-	TotalValue    string
-	SpeedValue    string
-	IsDualChannel bool
-	IsFastSpeed   bool
-	DIMMs         []Win32_PhysicalMemory
-}
-
 var (
 	hwndMain     windows.Handle
 	hwndLblMode  windows.Handle
@@ -274,16 +259,19 @@ var (
 	hFontValue windows.Handle
 	hFontBigOk windows.Handle
 
-	hBrushBg      windows.Handle
-	hBrushWhite   windows.Handle
-	hBrushOkBg    windows.Handle
-	hBrushBadBg   windows.Handle
-	hPenBorder    windows.Handle
-	hPenOkBorder  windows.Handle
-	hPenBadBorder windows.Handle
+	hBrushBg       windows.Handle
+	hBrushWhite    windows.Handle
+	hBrushOkBg     windows.Handle
+	hBrushWarnBg   windows.Handle
+	hBrushBadBg    windows.Handle
+	hPenBorder     windows.Handle
+	hPenOkBorder   windows.Handle
+	hPenWarnBorder windows.Handle
+	hPenBadBorder  windows.Handle
 
 	isDualChannel bool
 	isFastSpeed   bool
+	memoryStatus  MemoryStatus
 	currentDIMMs  []Win32_PhysicalMemory
 )
 
@@ -303,22 +291,6 @@ func createSegoeFont(height int32, weight uintptr) windows.Handle {
 		uintptr(unsafe.Pointer(toUTF16Ptr("Segoe UI"))),
 	)
 	return windows.Handle(f)
-}
-
-func isSpeedOK(active, rated uint32) bool {
-	if active < 2933 || rated == 0 {
-		return false
-	}
-	a := uint64(active) * 10
-	r := uint64(rated)
-	return a >= r*9 && a <= r*11
-}
-
-func ratedSpeed(d Win32_PhysicalMemory) uint32 {
-	if decoded, ok := decodePartNumberSpeed(d.PartNumber); ok {
-		return decoded
-	}
-	return d.Speed
 }
 
 func queryPhysicalMemoryCIM() ([]Win32_PhysicalMemory, error) {
@@ -387,57 +359,26 @@ func getMemoryReport() (MemoryReport, error) {
 	if err != nil {
 		return MemoryReport{}, err
 	}
+	return evaluateMemoryReport(dst), nil
+}
 
-	channels := make(map[string]bool)
-	speeds := make(map[uint32]bool)
-	var totalBytes uint64
-
-	reBank := regexp.MustCompile(`(?i)CHANNEL\s*([A-Z0-9]+)`)
-	reLoc := regexp.MustCompile(`(?i)DIMM_?([A-Z])\d`)
-
-	fast := len(dst) > 0
-	for _, d := range dst {
-		totalBytes += d.Capacity
-		if d.ConfiguredClockSpeed > 0 {
-			speeds[d.ConfiguredClockSpeed] = true
+func setStatusTooltip(text string, active bool) {
+	if hwndTooltip == 0 {
+		return
+	}
+	if active {
+		ti := TOOLINFOW{
+			CbSize:   uint32(unsafe.Sizeof(TOOLINFOW{})),
+			UFlags:   TTF_IDISHWND | TTF_SUBCLASS,
+			Hwnd:     hwndMain,
+			UId:      uintptr(hwndOk),
+			LpszText: toUTF16Ptr(text),
 		}
-		if !isSpeedOK(d.ConfiguredClockSpeed, ratedSpeed(d)) {
-			fast = false
-		}
-		if m := reBank.FindStringSubmatch(d.BankLabel); len(m) > 1 {
-			channels[strings.ToUpper(m[1])] = true
-		} else if m := reLoc.FindStringSubmatch(d.DeviceLocator); len(m) > 1 {
-			channels[strings.ToUpper(m[1])] = true
-		} else if strings.TrimSpace(d.BankLabel) != "" {
-			channels[strings.TrimSpace(d.BankLabel)] = true
-		}
+		procSendMessageW.Call(uintptr(hwndTooltip), TTM_UPDATETIPTEXTW, 0, uintptr(unsafe.Pointer(&ti)))
+		procSendMessageW.Call(uintptr(hwndTooltip), TTM_ACTIVATE, 1, 0)
+	} else {
+		procSendMessageW.Call(uintptr(hwndTooltip), TTM_ACTIVATE, 0, 0)
 	}
-
-	dual := len(channels) >= 2
-	mode := "Single-Channel"
-	if dual {
-		mode = fmt.Sprintf("Dual-Channel (%d channels)", len(channels))
-	} else if len(dst) == 0 {
-		mode = "Unknown"
-	}
-
-	var speedList []string
-	for s := range speeds {
-		speedList = append(speedList, fmt.Sprintf("%d MT/s", s))
-	}
-	if len(speedList) == 0 {
-		speedList = []string{"Unknown"}
-		fast = false
-	}
-
-	return MemoryReport{
-		ModeValue:     mode,
-		TotalValue:    fmt.Sprintf("%d GB", totalBytes/(1024*1024*1024)),
-		SpeedValue:    strings.Join(speedList, ", "),
-		IsDualChannel: dual,
-		IsFastSpeed:   fast,
-		DIMMs:         dst,
-	}, nil
 }
 
 func populateData() {
@@ -445,14 +386,13 @@ func populateData() {
 	if err != nil {
 		isDualChannel = false
 		isFastSpeed = false
+		memoryStatus = StatusBad
 		currentDIMMs = nil
 		procSetWindowTextW.Call(uintptr(hwndMode), uintptr(unsafe.Pointer(toUTF16Ptr("Query Error: "+err.Error()))))
 		procSetWindowTextW.Call(uintptr(hwndTotal), uintptr(unsafe.Pointer(toUTF16Ptr("-"))))
 		procSetWindowTextW.Call(uintptr(hwndSpeed), uintptr(unsafe.Pointer(toUTF16Ptr("-"))))
 		procSetWindowTextW.Call(uintptr(hwndOk), uintptr(unsafe.Pointer(toUTF16Ptr("X"))))
-		if hwndTooltip != 0 {
-			procSendMessageW.Call(uintptr(hwndTooltip), TTM_ACTIVATE, 1, 0)
-		}
+		setStatusTooltip("not running at optimal settings", true)
 		procInvalidateRect.Call(uintptr(hwndMain), 0, 1)
 		procInvalidateRect.Call(uintptr(hwndOk), 0, 1)
 		return
@@ -460,22 +400,23 @@ func populateData() {
 
 	isDualChannel = report.IsDualChannel
 	isFastSpeed = report.IsFastSpeed
+	memoryStatus = report.Status
 	currentDIMMs = report.DIMMs
 
 	procSetWindowTextW.Call(uintptr(hwndMode), uintptr(unsafe.Pointer(toUTF16Ptr(report.ModeValue))))
 	procSetWindowTextW.Call(uintptr(hwndTotal), uintptr(unsafe.Pointer(toUTF16Ptr(report.TotalValue))))
 	procSetWindowTextW.Call(uintptr(hwndSpeed), uintptr(unsafe.Pointer(toUTF16Ptr(report.SpeedValue))))
 
-	if isDualChannel && isFastSpeed {
+	switch memoryStatus {
+	case StatusOK:
 		procSetWindowTextW.Call(uintptr(hwndOk), uintptr(unsafe.Pointer(toUTF16Ptr("OK"))))
-		if hwndTooltip != 0 {
-			procSendMessageW.Call(uintptr(hwndTooltip), TTM_ACTIVATE, 0, 0)
-		}
-	} else {
+		setStatusTooltip("", false)
+	case StatusWarn:
+		procSetWindowTextW.Call(uintptr(hwndOk), uintptr(unsafe.Pointer(toUTF16Ptr("!"))))
+		setStatusTooltip("4 sticks with different speeds detected", true)
+	default:
 		procSetWindowTextW.Call(uintptr(hwndOk), uintptr(unsafe.Pointer(toUTF16Ptr("X"))))
-		if hwndTooltip != 0 {
-			procSendMessageW.Call(uintptr(hwndTooltip), TTM_ACTIVATE, 1, 0)
-		}
+		setStatusTooltip("not running at optimal settings", true)
 	}
 
 	procInvalidateRect.Call(uintptr(hwndMain), 0, 1)
@@ -586,16 +527,20 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		hBrushWhite = windows.Handle(bWhite)
 		bOk, _, _ := procCreateSolidBrush.Call(COLOR_OK_BG)
 		hBrushOkBg = windows.Handle(bOk)
+		bWarn, _, _ := procCreateSolidBrush.Call(COLOR_WARN_BG)
+		hBrushWarnBg = windows.Handle(bWarn)
 		bBad, _, _ := procCreateSolidBrush.Call(COLOR_BAD_BG)
 		hBrushBadBg = windows.Handle(bBad)
 		pBorder, _, _ := procCreatePen.Call(PS_SOLID, 1, COLOR_BORDER)
 		hPenBorder = windows.Handle(pBorder)
 		pOkBorder, _, _ := procCreatePen.Call(PS_SOLID, 2, COLOR_OK_BORDER)
 		hPenOkBorder = windows.Handle(pOkBorder)
+		pWarnBorder, _, _ := procCreatePen.Call(PS_SOLID, 2, COLOR_WARN_BORDER)
+		hPenWarnBorder = windows.Handle(pWarnBorder)
 		pBadBorder, _, _ := procCreatePen.Call(PS_SOLID, 2, COLOR_BAD_BORDER)
 		hPenBadBorder = windows.Handle(pBadBorder)
 
-		// Left big OK / X indicator (SS_NOTIFY required for hover tooltip)
+		// Left big OK / ! / X indicator (SS_NOTIFY required for hover tooltip)
 		stOk, _, _ := procCreateWindowExW.Call(0,
 			uintptr(unsafe.Pointer(toUTF16Ptr("STATIC"))),
 			uintptr(unsafe.Pointer(toUTF16Ptr(""))),
@@ -730,9 +675,12 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		)
 
 		// Draw CrystalDiskInfo-style left status box
-		if isDualChannel && isFastSpeed {
+		switch memoryStatus {
+		case StatusOK:
 			drawBox(windows.Handle(hdc), margin, topY, margin+okBoxW, topY+okBoxH, hBrushOkBg, hPenOkBorder)
-		} else {
+		case StatusWarn:
+			drawBox(windows.Handle(hdc), margin, topY, margin+okBoxW, topY+okBoxH, hBrushWarnBg, hPenWarnBorder)
+		default:
 			drawBox(windows.Handle(hdc), margin, topY, margin+okBoxW, topY+okBoxH, hBrushBadBg, hPenBadBorder)
 		}
 
@@ -760,14 +708,20 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 			return uintptr(hBrushBg)
 
 		case hwndOk:
-			if isDualChannel && isFastSpeed {
+			switch memoryStatus {
+			case StatusOK:
 				procSetBkColor.Call(hdc, COLOR_OK_BG)
 				procSetTextColor.Call(hdc, COLOR_GREEN)
 				return uintptr(hBrushOkBg)
+			case StatusWarn:
+				procSetBkColor.Call(hdc, COLOR_WARN_BG)
+				procSetTextColor.Call(hdc, COLOR_ORANGE)
+				return uintptr(hBrushWarnBg)
+			default:
+				procSetBkColor.Call(hdc, COLOR_BAD_BG)
+				procSetTextColor.Call(hdc, COLOR_RED)
+				return uintptr(hBrushBadBg)
 			}
-			procSetBkColor.Call(hdc, COLOR_BAD_BG)
-			procSetTextColor.Call(hdc, COLOR_RED)
-			return uintptr(hBrushBadBg)
 
 		case hwndMode:
 			procSetBkColor.Call(hdc, COLOR_WHITE)
@@ -780,7 +734,9 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 
 		case hwndSpeed:
 			procSetBkColor.Call(hdc, COLOR_WHITE)
-			if isFastSpeed {
+			if memoryStatus == StatusWarn {
+				procSetTextColor.Call(hdc, COLOR_ORANGE)
+			} else if isFastSpeed {
 				procSetTextColor.Call(hdc, COLOR_GREEN)
 			} else {
 				procSetTextColor.Call(hdc, COLOR_TEXT)
@@ -831,8 +787,8 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 	case WM_DESTROY:
 		for _, obj := range []windows.Handle{
 			hFontUI, hFontValue, hFontBigOk,
-			hBrushWhite, hBrushOkBg, hBrushBadBg,
-			hPenBorder, hPenOkBorder, hPenBadBorder,
+			hBrushWhite, hBrushOkBg, hBrushWarnBg, hBrushBadBg,
+			hPenBorder, hPenOkBorder, hPenWarnBorder, hPenBadBorder,
 		} {
 			if obj != 0 {
 				procDeleteObject.Call(uintptr(obj))
