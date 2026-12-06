@@ -39,18 +39,36 @@ var (
 	procInvalidateRect       = user32.NewProc("InvalidateRect")
 	procBeginPaint           = user32.NewProc("BeginPaint")
 	procEndPaint             = user32.NewProc("EndPaint")
-	procSetProcessDPIAware   = user32.NewProc("SetProcessDPIAware")
-	procGetModuleHandleW     = kernel32.NewProc("GetModuleHandleW")
-	procFreeConsole          = kernel32.NewProc("FreeConsole")
-	procSetTextColor         = gdi32.NewProc("SetTextColor")
-	procSetBkColor           = gdi32.NewProc("SetBkColor")
-	procCreateFontW          = gdi32.NewProc("CreateFontW")
-	procCreateSolidBrush     = gdi32.NewProc("CreateSolidBrush")
-	procCreatePen            = gdi32.NewProc("CreatePen")
-	procSelectObject         = gdi32.NewProc("SelectObject")
-	procRoundRect            = gdi32.NewProc("RoundRect")
-	procDeleteObject         = gdi32.NewProc("DeleteObject")
-	procInitCommonControlsEx = comctl32.NewProc("InitCommonControlsEx")
+	procSetProcessDPIAware     = user32.NewProc("SetProcessDPIAware")
+	procGetDC                  = user32.NewProc("GetDC")
+	procReleaseDC              = user32.NewProc("ReleaseDC")
+	procPrintWindow            = user32.NewProc("PrintWindow")
+	procOpenClipboard          = user32.NewProc("OpenClipboard")
+	procEmptyClipboard         = user32.NewProc("EmptyClipboard")
+	procSetClipboardData       = user32.NewProc("SetClipboardData")
+	procCloseClipboard         = user32.NewProc("CloseClipboard")
+	procGetKeyState            = user32.NewProc("GetKeyState")
+	procSetTimer               = user32.NewProc("SetTimer")
+	procKillTimer              = user32.NewProc("KillTimer")
+	procGetModuleHandleW       = kernel32.NewProc("GetModuleHandleW")
+	procFreeConsole            = kernel32.NewProc("FreeConsole")
+	procGlobalAlloc            = kernel32.NewProc("GlobalAlloc")
+	procGlobalLock             = kernel32.NewProc("GlobalLock")
+	procGlobalUnlock           = kernel32.NewProc("GlobalUnlock")
+	procGlobalFree             = kernel32.NewProc("GlobalFree")
+	procSetTextColor           = gdi32.NewProc("SetTextColor")
+	procSetBkColor             = gdi32.NewProc("SetBkColor")
+	procCreateFontW            = gdi32.NewProc("CreateFontW")
+	procCreateSolidBrush       = gdi32.NewProc("CreateSolidBrush")
+	procCreatePen              = gdi32.NewProc("CreatePen")
+	procSelectObject           = gdi32.NewProc("SelectObject")
+	procRoundRect              = gdi32.NewProc("RoundRect")
+	procDeleteObject           = gdi32.NewProc("DeleteObject")
+	procCreateCompatibleDC     = gdi32.NewProc("CreateCompatibleDC")
+	procDeleteDC               = gdi32.NewProc("DeleteDC")
+	procCreateCompatibleBitmap = gdi32.NewProc("CreateCompatibleBitmap")
+	procBitBlt                 = gdi32.NewProc("BitBlt")
+	procInitCommonControlsEx   = comctl32.NewProc("InitCommonControlsEx")
 )
 
 const (
@@ -74,8 +92,25 @@ const (
 	WM_PAINT          = 0x000F
 	WM_SETFONT        = 0x0030
 	WM_NOTIFY         = 0x004E
+	WM_KEYDOWN        = 0x0100
+	WM_TIMER          = 0x0113
 	WM_CTLCOLORSTATIC = 0x0138
 	WM_USER           = 0x0400
+
+	VK_SHIFT   = 0x10
+	VK_CONTROL = 0x11
+	VK_MENU    = 0x12
+	VK_C       = 0x43
+
+	CF_BITMAP            = 2
+	CF_UNICODETEXT       = 13
+	GMEM_MOVEABLE        = 0x0002
+	SRCCOPY              = 0x00CC0020
+	PW_CLIENTONLY        = 0x00000001
+	PW_RENDERFULLCONTENT = 0x00000002
+
+	TIMER_COPY_FEEDBACK = 1
+	APP_TITLE           = "RAM & Channel Inspector"
 
 	SW_SHOW   = 5
 	IDC_ARROW = 32512
@@ -275,6 +310,7 @@ var (
 	hasSuboptimalSlots bool
 	memoryStatus       MemoryStatus
 	currentDIMMs       []Win32_PhysicalMemory
+	currentReport      MemoryReport
 )
 
 func toUTF16Ptr(s string) *uint16 {
@@ -439,6 +475,103 @@ func setStatusTooltip(text string, active bool) {
 	}
 }
 
+func isKeyDown(vk uintptr) bool {
+	state, _, _ := procGetKeyState.Call(vk)
+	return (uint16(state) & 0x8000) != 0
+}
+
+func copyTextToClipboard(hwnd windows.Handle, text string) bool {
+	utf16, err := windows.UTF16FromString(strings.ReplaceAll(text, "\n", "\r\n"))
+	if err != nil || len(utf16) == 0 {
+		return false
+	}
+
+	byteLen := uintptr(len(utf16) * 2)
+	hMem, _, _ := procGlobalAlloc.Call(GMEM_MOVEABLE, byteLen)
+	if hMem == 0 {
+		return false
+	}
+
+	ptr, _, _ := procGlobalLock.Call(hMem)
+	if ptr == 0 {
+		procGlobalFree.Call(hMem)
+		return false
+	}
+
+	dst := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(utf16))
+	copy(dst, utf16)
+	procGlobalUnlock.Call(hMem)
+
+	opened, _, _ := procOpenClipboard.Call(uintptr(hwnd))
+	if opened == 0 {
+		procGlobalFree.Call(hMem)
+		return false
+	}
+	defer procCloseClipboard.Call()
+
+	procEmptyClipboard.Call()
+	res, _, _ := procSetClipboardData.Call(CF_UNICODETEXT, hMem)
+	if res == 0 {
+		procGlobalFree.Call(hMem)
+		return false
+	}
+	return true
+}
+
+func copyWindowImageToClipboard(hwnd windows.Handle) bool {
+	var rc RECT
+	procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&rc)))
+	w := rc.Right - rc.Left
+	h := rc.Bottom - rc.Top
+	if w <= 0 || h <= 0 {
+		return false
+	}
+
+	hdcWin, _, _ := procGetDC.Call(uintptr(hwnd))
+	if hdcWin == 0 {
+		return false
+	}
+	defer procReleaseDC.Call(uintptr(hwnd), hdcWin)
+
+	memDC, _, _ := procCreateCompatibleDC.Call(hdcWin)
+	if memDC == 0 {
+		return false
+	}
+	defer procDeleteDC.Call(memDC)
+
+	hBitmap, _, _ := procCreateCompatibleBitmap.Call(hdcWin, uintptr(w), uintptr(h))
+	if hBitmap == 0 {
+		return false
+	}
+
+	oldObj, _, _ := procSelectObject.Call(memDC, hBitmap)
+	printed, _, _ := procPrintWindow.Call(uintptr(hwnd), memDC, PW_CLIENTONLY|PW_RENDERFULLCONTENT)
+	if printed == 0 {
+		procBitBlt.Call(memDC, 0, 0, uintptr(w), uintptr(h), hdcWin, 0, 0, SRCCOPY)
+	}
+	procSelectObject.Call(memDC, oldObj)
+
+	opened, _, _ := procOpenClipboard.Call(uintptr(hwnd))
+	if opened == 0 {
+		procDeleteObject.Call(hBitmap)
+		return false
+	}
+	defer procCloseClipboard.Call()
+
+	procEmptyClipboard.Call()
+	res, _, _ := procSetClipboardData.Call(CF_BITMAP, hBitmap)
+	if res == 0 {
+		procDeleteObject.Call(hBitmap)
+		return false
+	}
+	return true
+}
+
+func flashCopiedTitle(hwnd windows.Handle, label string) {
+	procSetWindowTextW.Call(uintptr(hwnd), uintptr(unsafe.Pointer(toUTF16Ptr(APP_TITLE+" - "+label))))
+	procSetTimer.Call(uintptr(hwnd), TIMER_COPY_FEEDBACK, 2000, 0)
+}
+
 func populateData() {
 	report, err := getMemoryReport()
 	if err != nil {
@@ -448,6 +581,12 @@ func populateData() {
 		hasSuboptimalSlots = false
 		memoryStatus = StatusBad
 		currentDIMMs = nil
+		currentReport = MemoryReport{
+			ModeValue:  "Query Error: " + err.Error(),
+			TotalValue: "-",
+			SpeedValue: "-",
+			Status:     StatusBad,
+		}
 		procSetWindowTextW.Call(uintptr(hwndMode), uintptr(unsafe.Pointer(toUTF16Ptr("Query Error: "+err.Error()))))
 		procSetWindowTextW.Call(uintptr(hwndTotal), uintptr(unsafe.Pointer(toUTF16Ptr("-"))))
 		procSetWindowTextW.Call(uintptr(hwndSpeed), uintptr(unsafe.Pointer(toUTF16Ptr("-"))))
@@ -464,6 +603,7 @@ func populateData() {
 	hasSuboptimalSlots = report.HasSuboptimalSlots
 	memoryStatus = report.Status
 	currentDIMMs = report.DIMMs
+	currentReport = report
 
 	procSetWindowTextW.Call(uintptr(hwndMode), uintptr(unsafe.Pointer(toUTF16Ptr(report.ModeValue))))
 	procSetWindowTextW.Call(uintptr(hwndTotal), uintptr(unsafe.Pointer(toUTF16Ptr(report.TotalValue))))
@@ -852,7 +992,15 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		procInvalidateRect.Call(uintptr(hwnd), 0, 1)
 		return 0
 
+	case WM_TIMER:
+		if wParam == TIMER_COPY_FEEDBACK {
+			procKillTimer.Call(uintptr(hwnd), TIMER_COPY_FEEDBACK)
+			procSetWindowTextW.Call(uintptr(hwnd), uintptr(unsafe.Pointer(toUTF16Ptr(APP_TITLE))))
+		}
+		return 0
+
 	case WM_DESTROY:
+		procKillTimer.Call(uintptr(hwnd), TIMER_COPY_FEEDBACK)
 		for _, obj := range []windows.Handle{
 			hFontUI, hFontValue, hFontBigOk,
 			hBrushWhite, hBrushOkBg, hBrushWarnBg, hBrushBadBg,
@@ -903,7 +1051,7 @@ func main() {
 	hwnd, _, _ := procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(className)),
-		uintptr(unsafe.Pointer(toUTF16Ptr("RAM & Channel Inspector"))),
+		uintptr(unsafe.Pointer(toUTF16Ptr(APP_TITLE))),
 		WS_OVERLAPPEDWINDOW|WS_VISIBLE|WS_CLIPCHILDREN,
 		200, 200, 748, 410,
 		0, 0, hInst, 0,
@@ -917,6 +1065,18 @@ func main() {
 		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
 		if int32(ret) <= 0 {
 			break
+		}
+		if msg.Message == WM_KEYDOWN && msg.WParam == VK_C && isKeyDown(VK_CONTROL) && !isKeyDown(VK_MENU) {
+			if isKeyDown(VK_SHIFT) {
+				if copyWindowImageToClipboard(windows.Handle(hwnd)) {
+					flashCopiedTitle(windows.Handle(hwnd), "Copied Image")
+				}
+			} else {
+				if copyTextToClipboard(windows.Handle(hwnd), formatMemoryReportASCII(currentReport)) {
+					flashCopiedTitle(windows.Handle(hwnd), "Copied ASCII")
+				}
+			}
+			continue
 		}
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
