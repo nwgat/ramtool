@@ -269,10 +269,12 @@ var (
 	hPenWarnBorder windows.Handle
 	hPenBadBorder  windows.Handle
 
-	isDualChannel bool
-	isFastSpeed   bool
-	memoryStatus  MemoryStatus
-	currentDIMMs  []Win32_PhysicalMemory
+	isDualChannel      bool
+	isFastSpeed        bool
+	hasFourMixedSpeeds bool
+	hasSuboptimalSlots bool
+	memoryStatus       MemoryStatus
+	currentDIMMs       []Win32_PhysicalMemory
 )
 
 func toUTF16Ptr(s string) *uint16 {
@@ -354,12 +356,68 @@ func queryPhysicalMemory() ([]Win32_PhysicalMemory, error) {
 	return dst, nil
 }
 
+func queryTotalMemorySlotsCIM() (int, error) {
+	const psScript = `Get-CimInstance -ClassName Win32_PhysicalMemoryArray -ErrorAction Stop | Select-Object MemoryDevices,Use | ConvertTo-Json -Compress`
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var lastErr error
+	for _, shell := range []string{"powershell.exe", "pwsh.exe"} {
+		cmd := exec.CommandContext(ctx, shell, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript)
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			HideWindow:    true,
+			CreationFlags: CREATE_NO_WINDOW,
+		}
+		out, err := cmd.Output()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+
+		data := bytes.TrimSpace(bytes.TrimPrefix(out, []byte{0xEF, 0xBB, 0xBF}))
+		if len(data) == 0 || bytes.Equal(data, []byte("null")) {
+			return 0, nil
+		}
+
+		if data[0] == '{' {
+			var single Win32_PhysicalMemoryArray
+			if err := json.Unmarshal(data, &single); err != nil {
+				return 0, err
+			}
+			return countSystemMemorySlots([]Win32_PhysicalMemoryArray{single}), nil
+		}
+
+		var arrays []Win32_PhysicalMemoryArray
+		if err := json.Unmarshal(data, &arrays); err != nil {
+			return 0, err
+		}
+		return countSystemMemorySlots(arrays), nil
+	}
+
+	return 0, lastErr
+}
+
+func queryTotalMemorySlots() int {
+	var arrays []Win32_PhysicalMemoryArray
+	q := wmi.CreateQuery(&arrays, "")
+	if err := wmi.Query(q, &arrays); err == nil && len(arrays) > 0 {
+		return countSystemMemorySlots(arrays)
+	}
+
+	if slots, err := queryTotalMemorySlotsCIM(); err == nil {
+		return slots
+	}
+	return 0
+}
+
 func getMemoryReport() (MemoryReport, error) {
 	dst, err := queryPhysicalMemory()
 	if err != nil {
 		return MemoryReport{}, err
 	}
-	return evaluateMemoryReport(dst), nil
+	totalSlots := queryTotalMemorySlots()
+	return evaluateMemoryReportWithSlots(dst, totalSlots), nil
 }
 
 func setStatusTooltip(text string, active bool) {
@@ -386,6 +444,8 @@ func populateData() {
 	if err != nil {
 		isDualChannel = false
 		isFastSpeed = false
+		hasFourMixedSpeeds = false
+		hasSuboptimalSlots = false
 		memoryStatus = StatusBad
 		currentDIMMs = nil
 		procSetWindowTextW.Call(uintptr(hwndMode), uintptr(unsafe.Pointer(toUTF16Ptr("Query Error: "+err.Error()))))
@@ -400,6 +460,8 @@ func populateData() {
 
 	isDualChannel = report.IsDualChannel
 	isFastSpeed = report.IsFastSpeed
+	hasFourMixedSpeeds = report.HasFourMixedSpeeds
+	hasSuboptimalSlots = report.HasSuboptimalSlots
 	memoryStatus = report.Status
 	currentDIMMs = report.DIMMs
 
@@ -413,7 +475,11 @@ func populateData() {
 		setStatusTooltip("", false)
 	case StatusWarn:
 		procSetWindowTextW.Call(uintptr(hwndOk), uintptr(unsafe.Pointer(toUTF16Ptr("!"))))
-		setStatusTooltip("4 sticks with different speeds detected", true)
+		tooltip := report.WarnReason
+		if tooltip == "" {
+			tooltip = "not running at optimal settings"
+		}
+		setStatusTooltip(tooltip, true)
 	default:
 		procSetWindowTextW.Call(uintptr(hwndOk), uintptr(unsafe.Pointer(toUTF16Ptr("X"))))
 		setStatusTooltip("not running at optimal settings", true)
@@ -725,7 +791,9 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 
 		case hwndMode:
 			procSetBkColor.Call(hdc, COLOR_WHITE)
-			if isDualChannel {
+			if memoryStatus == StatusWarn && hasSuboptimalSlots {
+				procSetTextColor.Call(hdc, COLOR_ORANGE)
+			} else if isDualChannel {
 				procSetTextColor.Call(hdc, COLOR_GREEN)
 			} else {
 				procSetTextColor.Call(hdc, COLOR_TEXT)
@@ -734,7 +802,7 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 
 		case hwndSpeed:
 			procSetBkColor.Call(hdc, COLOR_WHITE)
-			if memoryStatus == StatusWarn {
+			if memoryStatus == StatusWarn && hasFourMixedSpeeds {
 				procSetTextColor.Call(hdc, COLOR_ORANGE)
 			} else if isFastSpeed {
 				procSetTextColor.Call(hdc, COLOR_GREEN)
