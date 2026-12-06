@@ -23,6 +23,11 @@ type Win32_PhysicalMemory struct {
 	PartNumber           string
 }
 
+type Win32_PhysicalMemoryArray struct {
+	MemoryDevices uint16
+	Use           uint16
+}
+
 type MemoryReport struct {
 	ModeValue          string
 	TotalValue         string
@@ -30,8 +35,57 @@ type MemoryReport struct {
 	IsDualChannel      bool
 	IsFastSpeed        bool
 	HasFourMixedSpeeds bool
+	HasSuboptimalSlots bool
+	WarnReason         string
 	Status             MemoryStatus
 	DIMMs              []Win32_PhysicalMemory
+}
+
+var (
+	reBank          = regexp.MustCompile(`(?i)CHANNEL\s*([A-Z0-9]+)`)
+	reLoc           = regexp.MustCompile(`(?i)DIMM[\s_-]?([A-Z])\d`)
+	reOneBasedSlot  = regexp.MustCompile(`(?i)(?:^|[\s_-]|DIMM[\s_-]*|DDR\d[\s_-]*)([A-D])([12])(?:$|[\s_-])`)
+	reZeroBasedSlot = regexp.MustCompile(`(?i)(?:^|[\s_-])DIMM[\s_-]*([01])(?:$|[\s_-])`)
+)
+
+func countSystemMemorySlots(arrays []Win32_PhysicalMemoryArray) int {
+	const systemMemoryUse = 3
+	systemTotal := 0
+	allTotal := 0
+	for _, a := range arrays {
+		n := int(a.MemoryDevices)
+		allTotal += n
+		if a.Use == systemMemoryUse {
+			systemTotal += n
+		}
+	}
+	if systemTotal > 0 {
+		return systemTotal
+	}
+	return allTotal
+}
+
+func isInnerSlot(d Win32_PhysicalMemory) bool {
+	loc := strings.TrimSpace(d.DeviceLocator)
+	if m := reOneBasedSlot.FindStringSubmatch(loc); len(m) > 2 {
+		return m[2] == "1"
+	}
+	if m := reZeroBasedSlot.FindStringSubmatch(loc); len(m) > 1 {
+		return m[1] == "0"
+	}
+	return false
+}
+
+func hasSuboptimalDualChannelSlots(dimms []Win32_PhysicalMemory, totalSlots int) bool {
+	if len(dimms) != 2 || totalSlots < 4 {
+		return false
+	}
+	for _, d := range dimms {
+		if isInnerSlot(d) {
+			return true
+		}
+	}
+	return false
 }
 
 func isSpeedOK(active, rated uint32) bool {
@@ -68,12 +122,13 @@ func hasFourSticksMixedSpeeds(dimms []Win32_PhysicalMemory) bool {
 }
 
 func evaluateMemoryReport(dst []Win32_PhysicalMemory) MemoryReport {
+	return evaluateMemoryReportWithSlots(dst, 0)
+}
+
+func evaluateMemoryReportWithSlots(dst []Win32_PhysicalMemory, totalSlots int) MemoryReport {
 	channels := make(map[string]bool)
 	speeds := make(map[uint32]bool)
 	var totalBytes uint64
-
-	reBank := regexp.MustCompile(`(?i)CHANNEL\s*([A-Z0-9]+)`)
-	reLoc := regexp.MustCompile(`(?i)DIMM_?([A-Z])\d`)
 
 	fast := len(dst) > 0
 	for _, d := range dst {
@@ -111,9 +166,16 @@ func evaluateMemoryReport(dst []Win32_PhysicalMemory) MemoryReport {
 	}
 
 	fourMixed := hasFourSticksMixedSpeeds(dst)
+	suboptimalSlots := dual && hasSuboptimalDualChannelSlots(dst, totalSlots)
+
 	status := StatusBad
+	warnReason := ""
 	if dual && fourMixed {
 		status = StatusWarn
+		warnReason = "4 sticks with different speeds detected"
+	} else if dual && fast && suboptimalSlots {
+		status = StatusWarn
+		warnReason = "2 sticks in non-preferred slots; A2/B2 is recommended for dual-channel"
 	} else if dual && fast {
 		status = StatusOK
 	}
@@ -125,6 +187,8 @@ func evaluateMemoryReport(dst []Win32_PhysicalMemory) MemoryReport {
 		IsDualChannel:      dual,
 		IsFastSpeed:        fast,
 		HasFourMixedSpeeds: fourMixed,
+		HasSuboptimalSlots: suboptimalSlots,
+		WarnReason:         warnReason,
 		Status:             status,
 		DIMMs:              dst,
 	}
