@@ -32,6 +32,8 @@ type MemoryReport struct {
 	ModeValue          string
 	TotalValue         string
 	SpeedValue         string
+	ReBARValue         string
+	ReBAREnabled       bool
 	IsDualChannel      bool
 	IsFastSpeed        bool
 	HasFourMixedSpeeds bool

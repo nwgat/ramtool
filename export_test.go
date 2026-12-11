@@ -12,6 +12,8 @@ func TestFormatMemoryReportASCII(t *testing.T) {
 		{DeviceLocator: "DIMM_A2", BankLabel: "Channel A", Capacity: gb8, Speed: 3200, ConfiguredClockSpeed: 3200, PartNumber: "F4-3200C16-8GTZR"},
 		{DeviceLocator: "DIMM_B2", BankLabel: "Channel B", Capacity: gb8, Speed: 3200, ConfiguredClockSpeed: 3200, PartNumber: "F4-3200C16-8GTZR"},
 	}, 4)
+	report.ReBARValue = "Enabled"
+	report.ReBAREnabled = true
 
 	out := formatMemoryReportASCII(report)
 
@@ -20,6 +22,7 @@ func TestFormatMemoryReportASCII(t *testing.T) {
 		"Mode:   Dual-Channel (2 channels)\n",
 		"Total:  16 GB\n",
 		"Speed:  3200 MT/s\n",
+		"ReBAR:  Enabled\n",
 		"| Slot (Locator) | Bank / Channel | Capacity | Rated Speed | Active Speed | Part Number      |",
 		"| DIMM_A2        | Channel A      | 8 GB     | 3200 MT/s   | 3200 MT/s    | F4-3200C16-8GTZR |",
 		"| DIMM_B2        | Channel B      | 8 GB     | 3200 MT/s   | 3200 MT/s    | F4-3200C16-8GTZR |",
