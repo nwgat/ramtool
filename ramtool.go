@@ -278,14 +278,28 @@ type TOOLINFOW struct {
 	LParam   uintptr
 }
 
+const (
+	layoutMargin      = int32(14)
+	layoutOkBoxW      = int32(126)
+	layoutOkBoxH      = int32(128) // 4 rows * 26 + 3 gaps * 8
+	layoutGap         = int32(16)
+	layoutLabelW      = int32(100)
+	layoutLabelGap    = int32(10)
+	layoutRowH        = int32(26)
+	layoutRowGap      = int32(8)
+	layoutSummaryRows = int32(4)
+)
+
 var (
 	hwndMain     windows.Handle
 	hwndLblMode  windows.Handle
 	hwndLblTotal windows.Handle
 	hwndLblSpeed windows.Handle
+	hwndLblReBAR windows.Handle
 	hwndMode     windows.Handle
 	hwndTotal    windows.Handle
 	hwndSpeed    windows.Handle
+	hwndReBAR    windows.Handle
 	hwndOk       windows.Handle
 	hwndTooltip  windows.Handle
 	hwndListView windows.Handle
@@ -306,6 +320,7 @@ var (
 
 	isDualChannel      bool
 	isFastSpeed        bool
+	isReBAREnabled     bool
 	hasFourMixedSpeeds bool
 	hasSuboptimalSlots bool
 	memoryStatus       MemoryStatus
@@ -453,7 +468,11 @@ func getMemoryReport() (MemoryReport, error) {
 		return MemoryReport{}, err
 	}
 	totalSlots := queryTotalMemorySlots()
-	return evaluateMemoryReportWithSlots(dst, totalSlots), nil
+	report := evaluateMemoryReportWithSlots(dst, totalSlots)
+	rebar := queryResizableBAR()
+	report.ReBARValue = rebar.Value
+	report.ReBAREnabled = rebar.Enabled
+	return report, nil
 }
 
 func setStatusTooltip(text string, active bool) {
@@ -575,30 +594,37 @@ func flashCopiedTitle(hwnd windows.Handle, label string) {
 func populateData() {
 	report, err := getMemoryReport()
 	if err != nil {
+		rebar := queryResizableBAR()
 		isDualChannel = false
 		isFastSpeed = false
+		isReBAREnabled = rebar.Enabled
 		hasFourMixedSpeeds = false
 		hasSuboptimalSlots = false
 		memoryStatus = StatusBad
 		currentDIMMs = nil
 		currentReport = MemoryReport{
-			ModeValue:  "Query Error: " + err.Error(),
-			TotalValue: "-",
-			SpeedValue: "-",
-			Status:     StatusBad,
+			ModeValue:    "Query Error: " + err.Error(),
+			TotalValue:   "-",
+			SpeedValue:   "-",
+			ReBARValue:   rebar.Value,
+			ReBAREnabled: rebar.Enabled,
+			Status:       StatusBad,
 		}
 		procSetWindowTextW.Call(uintptr(hwndMode), uintptr(unsafe.Pointer(toUTF16Ptr("Query Error: "+err.Error()))))
 		procSetWindowTextW.Call(uintptr(hwndTotal), uintptr(unsafe.Pointer(toUTF16Ptr("-"))))
 		procSetWindowTextW.Call(uintptr(hwndSpeed), uintptr(unsafe.Pointer(toUTF16Ptr("-"))))
+		procSetWindowTextW.Call(uintptr(hwndReBAR), uintptr(unsafe.Pointer(toUTF16Ptr(rebar.Value))))
 		procSetWindowTextW.Call(uintptr(hwndOk), uintptr(unsafe.Pointer(toUTF16Ptr("X"))))
 		setStatusTooltip("not running at optimal settings", true)
 		procInvalidateRect.Call(uintptr(hwndMain), 0, 1)
+		procInvalidateRect.Call(uintptr(hwndReBAR), 0, 1)
 		procInvalidateRect.Call(uintptr(hwndOk), 0, 1)
 		return
 	}
 
 	isDualChannel = report.IsDualChannel
 	isFastSpeed = report.IsFastSpeed
+	isReBAREnabled = report.ReBAREnabled
 	hasFourMixedSpeeds = report.HasFourMixedSpeeds
 	hasSuboptimalSlots = report.HasSuboptimalSlots
 	memoryStatus = report.Status
@@ -608,6 +634,7 @@ func populateData() {
 	procSetWindowTextW.Call(uintptr(hwndMode), uintptr(unsafe.Pointer(toUTF16Ptr(report.ModeValue))))
 	procSetWindowTextW.Call(uintptr(hwndTotal), uintptr(unsafe.Pointer(toUTF16Ptr(report.TotalValue))))
 	procSetWindowTextW.Call(uintptr(hwndSpeed), uintptr(unsafe.Pointer(toUTF16Ptr(report.SpeedValue))))
+	procSetWindowTextW.Call(uintptr(hwndReBAR), uintptr(unsafe.Pointer(toUTF16Ptr(report.ReBARValue))))
 
 	switch memoryStatus {
 	case StatusOK:
@@ -629,6 +656,7 @@ func populateData() {
 	procInvalidateRect.Call(uintptr(hwndMode), 0, 1)
 	procInvalidateRect.Call(uintptr(hwndTotal), 0, 1)
 	procInvalidateRect.Call(uintptr(hwndSpeed), 0, 1)
+	procInvalidateRect.Call(uintptr(hwndReBAR), 0, 1)
 	procInvalidateRect.Call(uintptr(hwndOk), 0, 1)
 
 	procSendMessageW.Call(uintptr(hwndListView), LVM_DELETEALLITEMS, 0, 0)
@@ -666,49 +694,43 @@ func layoutControls(w, h int32) {
 		return
 	}
 
-	const (
-		margin      = int32(14)
-		okBoxW      = int32(126)
-		okBoxH      = int32(94)
-		gap         = int32(16)
-		labelW      = int32(92)
-		labelGap    = int32(10)
-		rowH        = int32(26)
-		rowGap      = int32(8)
-		topY        = margin
-	)
+	topY := layoutMargin
 
 	// Big OK static inside left status box
-	procMoveWindow.Call(uintptr(hwndOk), uintptr(margin+4), uintptr(topY+4), uintptr(okBoxW-8), uintptr(okBoxH-8), 1)
+	procMoveWindow.Call(uintptr(hwndOk), uintptr(layoutMargin+4), uintptr(topY+4), uintptr(layoutOkBoxW-8), uintptr(layoutOkBoxH-8), 1)
 
 	// Right-side CrystalDiskInfo-style key/value rows
-	lblX := margin + okBoxW + gap
-	valBoxX := lblX + labelW + labelGap
-	valBoxW := w - valBoxX - margin
+	lblX := layoutMargin + layoutOkBoxW + layoutGap
+	valBoxX := lblX + layoutLabelW + layoutLabelGap
+	valBoxW := w - valBoxX - layoutMargin
 	if valBoxW < 80 {
 		valBoxW = 80
 	}
 
 	y0 := topY
-	y1 := topY + rowH + rowGap
-	y2 := topY + 2*(rowH+rowGap)
+	y1 := topY + layoutRowH + layoutRowGap
+	y2 := topY + 2*(layoutRowH+layoutRowGap)
+	y3 := topY + 3*(layoutRowH+layoutRowGap)
 
-	procMoveWindow.Call(uintptr(hwndLblMode), uintptr(lblX), uintptr(y0), uintptr(labelW), uintptr(rowH), 1)
-	procMoveWindow.Call(uintptr(hwndMode), uintptr(valBoxX+8), uintptr(y0+2), uintptr(valBoxW-14), uintptr(rowH-4), 1)
+	procMoveWindow.Call(uintptr(hwndLblMode), uintptr(lblX), uintptr(y0), uintptr(layoutLabelW), uintptr(layoutRowH), 1)
+	procMoveWindow.Call(uintptr(hwndMode), uintptr(valBoxX+8), uintptr(y0+2), uintptr(valBoxW-14), uintptr(layoutRowH-4), 1)
 
-	procMoveWindow.Call(uintptr(hwndLblTotal), uintptr(lblX), uintptr(y1), uintptr(labelW), uintptr(rowH), 1)
-	procMoveWindow.Call(uintptr(hwndTotal), uintptr(valBoxX+8), uintptr(y1+2), uintptr(valBoxW-14), uintptr(rowH-4), 1)
+	procMoveWindow.Call(uintptr(hwndLblTotal), uintptr(lblX), uintptr(y1), uintptr(layoutLabelW), uintptr(layoutRowH), 1)
+	procMoveWindow.Call(uintptr(hwndTotal), uintptr(valBoxX+8), uintptr(y1+2), uintptr(valBoxW-14), uintptr(layoutRowH-4), 1)
 
-	procMoveWindow.Call(uintptr(hwndLblSpeed), uintptr(lblX), uintptr(y2), uintptr(labelW), uintptr(rowH), 1)
-	procMoveWindow.Call(uintptr(hwndSpeed), uintptr(valBoxX+8), uintptr(y2+2), uintptr(valBoxW-14), uintptr(rowH-4), 1)
+	procMoveWindow.Call(uintptr(hwndLblSpeed), uintptr(lblX), uintptr(y2), uintptr(layoutLabelW), uintptr(layoutRowH), 1)
+	procMoveWindow.Call(uintptr(hwndSpeed), uintptr(valBoxX+8), uintptr(y2+2), uintptr(valBoxW-14), uintptr(layoutRowH-4), 1)
+
+	procMoveWindow.Call(uintptr(hwndLblReBAR), uintptr(lblX), uintptr(y3), uintptr(layoutLabelW), uintptr(layoutRowH), 1)
+	procMoveWindow.Call(uintptr(hwndReBAR), uintptr(valBoxX+8), uintptr(y3+2), uintptr(valBoxW-14), uintptr(layoutRowH-4), 1)
 
 	// Bottom ListView table
-	lvTop := topY + okBoxH + margin
-	lvH := h - lvTop - margin
+	lvTop := topY + layoutOkBoxH + layoutMargin
+	lvH := h - lvTop - layoutMargin
 	if lvH < 60 {
 		lvH = 60
 	}
-	procMoveWindow.Call(uintptr(hwndListView), uintptr(margin), uintptr(lvTop), uintptr(w-2*margin), uintptr(lvH), 1)
+	procMoveWindow.Call(uintptr(hwndListView), uintptr(layoutMargin), uintptr(lvTop), uintptr(w-2*layoutMargin), uintptr(lvH), 1)
 }
 
 func drawBox(hdc windows.Handle, left, top, right, bottom int32, brush, pen windows.Handle) {
@@ -799,6 +821,14 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		hwndLblSpeed = windows.Handle(lblSpeed)
 		procSendMessageW.Call(lblSpeed, WM_SETFONT, uintptr(hFontUI), 1)
 
+		lblReBAR, _, _ := procCreateWindowExW.Call(0,
+			uintptr(unsafe.Pointer(toUTF16Ptr("STATIC"))),
+			uintptr(unsafe.Pointer(toUTF16Ptr("Resizable BAR"))),
+			WS_CHILD|WS_VISIBLE|SS_RIGHT|SS_CENTERIMAGE,
+			0, 0, 0, 0, uintptr(hwnd), 0, hInst, 0)
+		hwndLblReBAR = windows.Handle(lblReBAR)
+		procSendMessageW.Call(lblReBAR, WM_SETFONT, uintptr(hFontUI), 1)
+
 		// Value fields
 		stMode, _, _ := procCreateWindowExW.Call(0,
 			uintptr(unsafe.Pointer(toUTF16Ptr("STATIC"))),
@@ -823,6 +853,14 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 			0, 0, 0, 0, uintptr(hwnd), 0, hInst, 0)
 		hwndSpeed = windows.Handle(stSpeed)
 		procSendMessageW.Call(stSpeed, WM_SETFONT, uintptr(hFontValue), 1)
+
+		stReBAR, _, _ := procCreateWindowExW.Call(0,
+			uintptr(unsafe.Pointer(toUTF16Ptr("STATIC"))),
+			uintptr(unsafe.Pointer(toUTF16Ptr(""))),
+			WS_CHILD|WS_VISIBLE|SS_LEFT|SS_CENTERIMAGE|SS_ENDELLIPSIS,
+			0, 0, 0, 0, uintptr(hwnd), 0, hInst, 0)
+		hwndReBAR = windows.Handle(stReBAR)
+		procSendMessageW.Call(stReBAR, WM_SETFONT, uintptr(hFontValue), 1)
 
 		// ListView control
 		lv, _, _ := procCreateWindowExW.Call(0,
@@ -868,35 +906,25 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&rc)))
 		w := rc.Right - rc.Left
 
-		const (
-			margin   = int32(14)
-			okBoxW   = int32(126)
-			okBoxH   = int32(94)
-			gap      = int32(16)
-			labelW   = int32(92)
-			labelGap = int32(10)
-			rowH     = int32(26)
-			rowGap   = int32(8)
-			topY     = margin
-		)
+		topY := layoutMargin
 
 		// Draw CrystalDiskInfo-style left status box
 		switch memoryStatus {
 		case StatusOK:
-			drawBox(windows.Handle(hdc), margin, topY, margin+okBoxW, topY+okBoxH, hBrushOkBg, hPenOkBorder)
+			drawBox(windows.Handle(hdc), layoutMargin, topY, layoutMargin+layoutOkBoxW, topY+layoutOkBoxH, hBrushOkBg, hPenOkBorder)
 		case StatusWarn:
-			drawBox(windows.Handle(hdc), margin, topY, margin+okBoxW, topY+okBoxH, hBrushWarnBg, hPenWarnBorder)
+			drawBox(windows.Handle(hdc), layoutMargin, topY, layoutMargin+layoutOkBoxW, topY+layoutOkBoxH, hBrushWarnBg, hPenWarnBorder)
 		default:
-			drawBox(windows.Handle(hdc), margin, topY, margin+okBoxW, topY+okBoxH, hBrushBadBg, hPenBadBorder)
+			drawBox(windows.Handle(hdc), layoutMargin, topY, layoutMargin+layoutOkBoxW, topY+layoutOkBoxH, hBrushBadBg, hPenBadBorder)
 		}
 
 		// Draw flat white bordered boxes behind each value field
-		valBoxX := margin + okBoxW + gap + labelW + labelGap
-		valBoxRight := w - margin
+		valBoxX := layoutMargin + layoutOkBoxW + layoutGap + layoutLabelW + layoutLabelGap
+		valBoxRight := w - layoutMargin
 		if valBoxRight > valBoxX+40 {
-			for i := int32(0); i < 3; i++ {
-				y := topY + i*(rowH+rowGap)
-				drawBox(windows.Handle(hdc), valBoxX, y, valBoxRight, y+rowH, hBrushWhite, hPenBorder)
+			for i := int32(0); i < layoutSummaryRows; i++ {
+				y := topY + i*(layoutRowH+layoutRowGap)
+				drawBox(windows.Handle(hdc), valBoxX, y, valBoxRight, y+layoutRowH, hBrushWhite, hPenBorder)
 			}
 		}
 
@@ -908,7 +936,7 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		ctrl := windows.Handle(lParam)
 
 		switch ctrl {
-		case hwndLblMode, hwndLblTotal, hwndLblSpeed:
+		case hwndLblMode, hwndLblTotal, hwndLblSpeed, hwndLblReBAR:
 			procSetBkColor.Call(hdc, COLOR_BG)
 			procSetTextColor.Call(hdc, COLOR_LABEL)
 			return uintptr(hBrushBg)
@@ -945,6 +973,15 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 			if memoryStatus == StatusWarn && hasFourMixedSpeeds {
 				procSetTextColor.Call(hdc, COLOR_ORANGE)
 			} else if isFastSpeed {
+				procSetTextColor.Call(hdc, COLOR_GREEN)
+			} else {
+				procSetTextColor.Call(hdc, COLOR_TEXT)
+			}
+			return uintptr(hBrushWhite)
+
+		case hwndReBAR:
+			procSetBkColor.Call(hdc, COLOR_WHITE)
+			if isReBAREnabled {
 				procSetTextColor.Call(hdc, COLOR_GREEN)
 			} else {
 				procSetTextColor.Call(hdc, COLOR_TEXT)
@@ -1053,7 +1090,7 @@ func main() {
 		uintptr(unsafe.Pointer(className)),
 		uintptr(unsafe.Pointer(toUTF16Ptr(APP_TITLE))),
 		WS_OVERLAPPEDWINDOW|WS_VISIBLE|WS_CLIPCHILDREN,
-		200, 200, 748, 410,
+		200, 200, 748, 444,
 		0, 0, hInst, 0,
 	)
 

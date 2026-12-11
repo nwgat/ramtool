@@ -24,6 +24,9 @@ func formatMemoryReportASCII(report MemoryReport) string {
 	b.WriteString(fmt.Sprintf("Mode:   %s\n", report.ModeValue))
 	b.WriteString(fmt.Sprintf("Total:  %s\n", report.TotalValue))
 	b.WriteString(fmt.Sprintf("Speed:  %s\n", report.SpeedValue))
+	if report.ReBARValue != "" {
+		b.WriteString(fmt.Sprintf("ReBAR:  %s\n", report.ReBARValue))
+	}
 
 	if len(report.DIMMs) == 0 {
 		return b.String()
